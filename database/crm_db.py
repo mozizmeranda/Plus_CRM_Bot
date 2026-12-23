@@ -225,46 +225,68 @@ async def run_crm_migrations(conn) -> None:
                 (h, send_time, days_before),
             )
 
-    # Seed crm_skills if empty
-    async with conn.execute("SELECT COUNT(*) FROM crm_skills") as cur:
-        cnt = (await cur.fetchone())[0]
-    if cnt == 0:
-        for key, name, order in DEFAULT_SKILLS:
-            await conn.execute(
-                "INSERT OR IGNORE INTO crm_skills (key, name, sort_order, is_active) VALUES (?, ?, ?, 1)",
-                (key, name, order),
-            )
-
-    # One-time migration of crm_students.skills_json -> crm_skill_ratings
-    async with conn.execute("SELECT COUNT(*) FROM crm_skill_ratings") as cur:
-        ratings_cnt = (await cur.fetchone())[0]
-    if ratings_cnt == 0:
-        today_str = datetime.now(tashkent_tz).date().isoformat()
+    # Seed crm_skills if empty (only if 0001_drop_achievements has not been applied)
+    achievements_dropped = False
+    try:
         async with conn.execute(
-            "SELECT id, skills_json, trainer_id FROM crm_students WHERE skills_json IS NOT NULL AND skills_json != ''"
+            "SELECT 1 FROM schema_migrations WHERE version='0001_drop_achievements'"
         ) as cur:
-            students_with_skills = await cur.fetchall()
-        for stu_id, skills_raw, trainer_id in students_with_skills:
-            try:
-                skills_dict = json.loads(skills_raw)
-                if not isinstance(skills_dict, dict):
-                    continue
-                for sk_key, val in skills_dict.items():
-                    if val is None:
-                        continue
-                    try:
-                        int_val = int(val)
-                    except (TypeError, ValueError):
-                        continue
-                    if 1 <= int_val <= 10:
-                        await conn.execute(
-                            """INSERT OR IGNORE INTO crm_skill_ratings
-                               (student_id, skill_key, rated_at, value, created_by)
-                               VALUES (?, ?, ?, ?, ?)""",
-                            (stu_id, sk_key, today_str, int_val, trainer_id),
-                        )
-            except Exception:
-                continue
+            achievements_dropped = (await cur.fetchone()) is not None
+    except Exception:
+        pass
+
+    if not achievements_dropped:
+        try:
+            async with conn.execute("SELECT COUNT(*) FROM crm_skills") as cur:
+                cnt = (await cur.fetchone())[0]
+            if cnt == 0:
+                for key, name, order in DEFAULT_SKILLS:
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO crm_skills (key, name, sort_order, is_active) VALUES (?, ?, ?, 1)",
+                        (key, name, order),
+                    )
+        except Exception:
+            pass
+
+        # One-time migration of crm_students.skills_json -> crm_skill_ratings
+        try:
+            async with conn.execute("PRAGMA table_info(crm_students)") as cur:
+                stu_cols = {r[1] for r in await cur.fetchall()}
+            if "skills_json" in stu_cols:
+                async with conn.execute("SELECT COUNT(*) FROM crm_skill_ratings") as cur:
+                    ratings_cnt = (await cur.fetchone())[0]
+                if ratings_cnt == 0:
+                    today_str = datetime.now(tashkent_tz).date().isoformat()
+                    async with conn.execute(
+                        "SELECT id, skills_json, trainer_id FROM crm_students WHERE skills_json IS NOT NULL AND skills_json != ''"
+                    ) as cur:
+                        students_with_skills = await cur.fetchall()
+                    for stu_id, skills_raw, trainer_id in students_with_skills:
+                        try:
+                            skills_dict = json.loads(skills_raw)
+                            if not isinstance(skills_dict, dict):
+                                continue
+                            for sk_key, val in skills_dict.items():
+                                if val is None:
+                                    continue
+                                try:
+                                    int_val = int(val)
+                                except (TypeError, ValueError):
+                                    continue
+                                if 1 <= int_val <= 10:
+                                    await conn.execute(
+                                        """INSERT OR IGNORE INTO crm_skill_ratings
+                                           (student_id, skill_key, rated_at, value, created_by)
+                                           VALUES (?, ?, ?, ?, ?)""",
+                                        (stu_id, sk_key, today_str, int_val, trainer_id),
+                                    )
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+    else:
+        await conn.execute("DROP TABLE IF EXISTS crm_skill_ratings")
+        await conn.execute("DROP TABLE IF EXISTS crm_skills")
 
     await conn.commit()
 
