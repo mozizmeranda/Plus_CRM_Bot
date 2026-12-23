@@ -274,12 +274,6 @@ class CRMDbMixin:
 
     @staticmethod
     def _student_row_to_dict(r: tuple) -> dict:
-        skills_dict = None
-        if r[13]:
-            try:
-                skills_dict = json.loads(r[13])
-            except Exception:
-                skills_dict = None
         return {
             "id": r[0],
             "full_name": r[1],
@@ -295,12 +289,11 @@ class CRMDbMixin:
             "notes": r[10],
             "coach_comment": r[11],
             "skill_level": r[12],
-            "skills_json": skills_dict,
-            "polls_enabled": bool(r[14]) if r[14] is not None else True,
-            "last_notif_7d_date": r[15],
-            "last_notif_3d_date": r[16],
-            "created_by": r[17],
-            "created_at": r[18],
+            "polls_enabled": bool(r[13]) if r[13] is not None else True,
+            "last_notif_7d_date": r[14],
+            "last_notif_3d_date": r[15],
+            "created_by": r[16],
+            "created_at": r[17],
         }
 
     # ── Permissions & Privacy ────────────────────────────────────────────────
@@ -362,7 +355,7 @@ class CRMDbMixin:
         row = await self.execute(
             """SELECT id, full_name, phone, telegram_id, invite_token, status,
                       next_payment_date, payment_amount, trainer_id, calendar_id,
-                      notes, coach_comment, skill_level, skills_json, polls_enabled,
+                      notes, coach_comment, skill_level, polls_enabled,
                       last_notif_7d_date, last_notif_3d_date, created_by, created_at
                FROM crm_students WHERE id=?""",
             (student_id,),
@@ -374,7 +367,7 @@ class CRMDbMixin:
         row = await self.execute(
             """SELECT id, full_name, phone, telegram_id, invite_token, status,
                       next_payment_date, payment_amount, trainer_id, calendar_id,
-                      notes, coach_comment, skill_level, skills_json, polls_enabled,
+                      notes, coach_comment, skill_level, polls_enabled,
                       last_notif_7d_date, last_notif_3d_date, created_by, created_at
                FROM crm_students WHERE telegram_id=?""",
             (telegram_id,),
@@ -395,17 +388,15 @@ class CRMDbMixin:
         notes: Optional[str] = None,
         coach_comment: Optional[str] = None,
         skill_level: Optional[str] = None,
-        skills_json: Optional[dict] = None,
     ) -> dict:
         token = secrets.token_urlsafe(12)
         eff_trainer = trainer_id if trainer_id is not None else created_by
-        skills_str = json.dumps(skills_json, ensure_ascii=False) if skills_json is not None else None
         async with self._tx_lock:
             await self.connection.execute(
                 """INSERT INTO crm_students
                    (full_name, phone, invite_token, status, next_payment_date, payment_amount,
-                    trainer_id, calendar_id, notes, coach_comment, skill_level, skills_json, created_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    trainer_id, calendar_id, notes, coach_comment, skill_level, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     full_name,
                     phone,
@@ -418,7 +409,6 @@ class CRMDbMixin:
                     notes,
                     coach_comment,
                     skill_level,
-                    skills_str,
                     created_by,
                 ),
             )
@@ -426,14 +416,6 @@ class CRMDbMixin:
             row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
             stu_id = row[0]
 
-        if skills_json:
-            today_str = datetime.now(tashkent_tz).date().isoformat()
-            await self.save_skill_ratings(
-                stu_id,
-                today_str,
-                [{"skill_key": k, "value": int(v)} for k, v in skills_json.items() if v is not None],
-                created_by,
-            )
         return await self.get_crm_student(stu_id)
 
     async def update_crm_student(self, student_id: int, data: dict) -> Optional[dict]:
@@ -455,11 +437,6 @@ class CRMDbMixin:
                 else:
                     params.append(v)
 
-        skills_changed = "skills_json" in data and data["skills_json"] is not None
-        if skills_changed:
-            updates.append("skills_json=?")
-            params.append(json.dumps(data["skills_json"], ensure_ascii=False))
-
         if updates:
             params.append(student_id)
             async with self._tx_lock:
@@ -468,18 +445,6 @@ class CRMDbMixin:
                     tuple(params),
                 )
                 await self.connection.commit()
-
-        if skills_changed:
-            old_skills = old.get("skills_json") or {}
-            new_skills = data["skills_json"] or {}
-            changed_items = [
-                {"skill_key": k, "value": int(v)}
-                for k, v in new_skills.items()
-                if v is not None and old_skills.get(k) != v
-            ]
-            if changed_items:
-                today_str = datetime.now(tashkent_tz).date().isoformat()
-                await self.save_skill_ratings(student_id, today_str, changed_items, old.get("trainer_id"))
 
         return await self.get_crm_student(student_id)
 
@@ -498,7 +463,7 @@ class CRMDbMixin:
     ) -> List[dict]:
         sql = """SELECT id, full_name, phone, telegram_id, invite_token, status,
                         next_payment_date, payment_amount, trainer_id, calendar_id,
-                        notes, coach_comment, skill_level, skills_json, polls_enabled,
+                        notes, coach_comment, skill_level, polls_enabled,
                         last_notif_7d_date, last_notif_3d_date, created_by, created_at
                  FROM crm_students"""
         params: list = []
@@ -675,7 +640,7 @@ class CRMDbMixin:
 
         sql = """SELECT id, full_name, phone, telegram_id, invite_token, status,
                         next_payment_date, payment_amount, trainer_id, calendar_id,
-                        notes, coach_comment, skill_level, skills_json, polls_enabled,
+                        notes, coach_comment, skill_level, polls_enabled,
                         last_notif_7d_date, last_notif_3d_date, created_by, created_at
                  FROM crm_students
                  WHERE (next_payment_date IS NOT NULL AND next_payment_date <= ?)
@@ -1190,139 +1155,6 @@ class CRMDbMixin:
             return c_row is not None
         return False
 
-    # ── Skills & Ratings ─────────────────────────────────────────────────────
-
-    async def get_active_skills(self) -> List[dict]:
-        rows = await self.execute(
-            "SELECT key, name, sort_order, is_active FROM crm_skills WHERE is_active=1 ORDER BY sort_order, key",
-            fetchall=True,
-        ) or []
-        return [{"key": r[0], "name": r[1], "sort_order": r[2], "is_active": bool(r[3])} for r in rows]
-
-    async def recalculate_student_skills_json(self, student_id: int) -> dict:
-        rows = await self.execute(
-            """SELECT skill_key, value
-               FROM crm_skill_ratings
-               WHERE student_id=?
-               ORDER BY rated_at DESC, id DESC""",
-            (student_id,),
-            fetchall=True,
-        ) or []
-        latest: Dict[str, int] = {}
-        for sk_key, val in rows:
-            if sk_key not in latest:
-                latest[sk_key] = val
-        skills_str = json.dumps(latest, ensure_ascii=False)
-        async with self._tx_lock:
-            await self.connection.execute(
-                "UPDATE crm_students SET skills_json=? WHERE id=?",
-                (skills_str, student_id),
-            )
-            await self.connection.commit()
-        return latest
-
-    async def save_skill_ratings(
-        self, student_id: int, rated_at: str, ratings: List[dict], created_by: Optional[int]
-    ) -> dict:
-        async with self._tx_lock:
-            for item in ratings:
-                await self.connection.execute(
-                    """INSERT INTO crm_skill_ratings
-                       (student_id, skill_key, rated_at, value, comment, created_by)
-                       VALUES (?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(student_id, skill_key, rated_at) DO UPDATE SET
-                           value=excluded.value,
-                           comment=excluded.comment,
-                           created_by=excluded.created_by""",
-                    (
-                        student_id,
-                        item["skill_key"],
-                        rated_at,
-                        item["value"],
-                        item.get("comment"),
-                        created_by,
-                    ),
-                )
-            await self.connection.commit()
-        latest = await self.recalculate_student_skills_json(student_id)
-        return {"student_id": student_id, "rated_at": rated_at, "skills": latest}
-
-    async def get_skill_ratings_history(
-        self, student_id: int, from_date: Optional[str] = None, to_date: Optional[str] = None
-    ) -> List[dict]:
-        sql = """SELECT r.id, r.student_id, r.skill_key, k.name, r.rated_at, r.value, r.comment, r.created_by, r.created_at
-                 FROM crm_skill_ratings r
-                 LEFT JOIN crm_skills k ON k.key = r.skill_key
-                 WHERE r.student_id=?"""
-        params: list = [student_id]
-        if from_date:
-            sql += " AND r.rated_at >= ?"
-            params.append(from_date)
-        if to_date:
-            sql += " AND r.rated_at <= ?"
-            params.append(to_date)
-        sql += " ORDER BY r.rated_at DESC, k.sort_order ASC"
-        rows = await self.execute(sql, tuple(params), fetchall=True) or []
-        return [
-            {
-                "id": r[0],
-                "student_id": r[1],
-                "skill_key": r[2],
-                "skill_name": r[3],
-                "rated_at": r[4],
-                "value": r[5],
-                "comment": r[6],
-                "created_by": r[7],
-                "created_at": r[8],
-            }
-            for r in rows
-        ]
-
-    async def get_skill_rating_by_id(self, rating_id: int) -> Optional[dict]:
-        row = await self.execute(
-            "SELECT id, student_id, skill_key, rated_at, value FROM crm_skill_ratings WHERE id=?",
-            (rating_id,),
-            fetchone=True,
-        )
-        if not row:
-            return None
-        return {"id": row[0], "student_id": row[1], "skill_key": row[2], "rated_at": row[3], "value": row[4]}
-
-    async def delete_skill_rating(self, rating_id: int) -> Optional[dict]:
-        existing = await self.get_skill_rating_by_id(rating_id)
-        if not existing:
-            return None
-        async with self._tx_lock:
-            await self.connection.execute("DELETE FROM crm_skill_ratings WHERE id=?", (rating_id,))
-            await self.connection.commit()
-        latest = await self.recalculate_student_skills_json(existing["student_id"])
-        return {"deleted_id": rating_id, "student_id": existing["student_id"], "skills": latest}
-
-    async def get_student_progress_data(
-        self, student_id: int, from_date: Optional[str] = None, to_date: Optional[str] = None
-    ) -> dict:
-        active_skills = await self.get_active_skills()
-        sql = "SELECT skill_key, rated_at, value FROM crm_skill_ratings WHERE student_id=?"
-        params: list = [student_id]
-        if from_date:
-            sql += " AND rated_at >= ?"
-            params.append(from_date)
-        if to_date:
-            sql += " AND rated_at <= ?"
-            params.append(to_date)
-        sql += " ORDER BY rated_at ASC"
-        rows = await self.execute(sql, tuple(params), fetchall=True) or []
-
-        dates = sorted({r[1] for r in rows})
-        date_idx = {d: i for i, d in enumerate(dates)}
-        skills_series: Dict[str, List[Optional[int]]] = {
-            sk["key"]: [None] * len(dates) for sk in active_skills
-        }
-        for sk_key, rated_at, val in rows:
-            if sk_key in skills_series:
-                skills_series[sk_key][date_idx[rated_at]] = val
-        return {"dates": dates, "skills": skills_series}
-
     # ── Event Students & Scheduler Helpers ───────────────────────────────────
 
     async def get_students_for_event(
@@ -1338,7 +1170,7 @@ class CRMDbMixin:
             rows = await self.execute(
                 """SELECT s.id, s.full_name, s.phone, s.telegram_id, s.invite_token, s.status,
                           s.next_payment_date, s.payment_amount, s.trainer_id, s.calendar_id,
-                          s.notes, s.coach_comment, s.skill_level, s.skills_json, s.polls_enabled,
+                          s.notes, s.coach_comment, s.skill_level, s.polls_enabled,
                           s.last_notif_7d_date, s.last_notif_3d_date, s.created_by, s.created_at
                    FROM crm_group_members gm
                    JOIN crm_students s ON s.id = gm.student_id
@@ -1567,17 +1399,7 @@ class CRMDbMixin:
             "streak": streak,
         }
 
-        # 4. player_card
-        active_skills = await self.get_active_skills()
-        saved_skills = student.get("skills_json") or {}
-        skills_map = {sk["key"]: saved_skills.get(sk["key"], None) for sk in active_skills}
-        player_card = {
-            "skill_level": student.get("skill_level"),
-            "skills": skills_map,
-            "skill_labels": [{"key": sk["key"], "name": sk["name"]} for sk in active_skills],
-        }
-
-        # 5. coach_comment
+        # 4. coach_comment
         coach_comment = student.get("coach_comment")
 
         # 6. history
@@ -1617,7 +1439,6 @@ class CRMDbMixin:
                 "payment_info": payment_info,
                 "upcoming_trainings": upcoming,
                 "gamification": gamification,
-                "player_card": player_card,
                 "coach_comment": coach_comment,
                 "history": {
                     "recent_attendance": recent_att,

@@ -1,0 +1,252 @@
+# database/migrations.py
+"""
+Версионные миграции SQLite с поддержкой отката (up / down).
+Запуск из CLI:
+    python -m database.migrations upgrade
+    python -m database.migrations downgrade 0001_drop_achievements
+"""
+import asyncio
+import logging
+import os
+from typing import Awaitable, Callable, List, Tuple
+
+import aiosqlite
+
+logger = logging.getLogger(__name__)
+
+
+async def _up_0001_drop_achievements(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP TABLE IF EXISTS crm_skill_ratings")
+    await conn.execute("DROP TABLE IF EXISTS crm_skills")
+    try:
+        await conn.execute("ALTER TABLE crm_students DROP COLUMN skills_json")
+    except Exception:
+        pass
+
+
+async def _down_0001_drop_achievements(conn: aiosqlite.Connection) -> None:
+    try:
+        await conn.execute("ALTER TABLE crm_students ADD COLUMN skills_json TEXT NULL")
+    except Exception:
+        pass
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS crm_skills (
+            key TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            sort_order INTEGER,
+            is_active INTEGER DEFAULT 1
+        )"""
+    )
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS crm_skill_ratings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            skill_key TEXT NOT NULL,
+            rated_at DATE NOT NULL,
+            value INTEGER NOT NULL,
+            comment TEXT NULL,
+            created_by INTEGER NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (student_id, skill_key, rated_at),
+            FOREIGN KEY (student_id) REFERENCES crm_students (id) ON DELETE CASCADE,
+            FOREIGN KEY (skill_key) REFERENCES crm_skills (key)
+        )"""
+    )
+
+
+async def _up_0002_feed_tables(conn: aiosqlite.Connection) -> None:
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS feed_posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NULL,
+            text TEXT NOT NULL,
+            type TEXT NOT NULL,
+            event_date DATE NULL,
+            location TEXT NULL,
+            external_link TEXT NULL,
+            is_published INTEGER NOT NULL DEFAULT 0,
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS feed_post_images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (post_id) REFERENCES feed_posts (id) ON DELETE CASCADE
+        )"""
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_feed_posts_pub_pin_created ON feed_posts (is_published, is_pinned DESC, created_at DESC, id DESC)"
+    )
+    await conn.execute("CREATE INDEX IF NOT EXISTS ix_feed_posts_type ON feed_posts (type)")
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_feed_post_images_post_order ON feed_post_images (post_id, sort_order)"
+    )
+
+
+async def _down_0002_feed_tables(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP INDEX IF EXISTS ix_feed_post_images_post_order")
+    await conn.execute("DROP INDEX IF EXISTS ix_feed_posts_type")
+    await conn.execute("DROP INDEX IF EXISTS ix_feed_posts_pub_pin_created")
+    await conn.execute("DROP TABLE IF EXISTS feed_post_images")
+    await conn.execute("DROP TABLE IF EXISTS feed_posts")
+
+
+INITIAL_MARKET_CATEGORIES = [
+    ("Ракетки", "rackets", 1),
+    ("Мячи", "balls", 2),
+    ("Струны", "strings", 3),
+    ("Обувь", "shoes", 4),
+    ("Одежда", "apparel", 5),
+    ("Сумки и чехлы", "bags", 6),
+    ("Аксессуары", "accessories", 7),
+    ("Другое", "other", 8),
+]
+
+
+async def _up_0003_market_tables(conn: aiosqlite.Connection) -> None:
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS market_categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_active INTEGER NOT NULL DEFAULT 1
+        )"""
+    )
+    for name, slug, order in INITIAL_MARKET_CATEGORIES:
+        await conn.execute(
+            "INSERT OR IGNORE INTO market_categories (name, slug, sort_order, is_active) VALUES (?, ?, ?, 1)",
+            (name, slug, order),
+        )
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS market_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            category_id INTEGER NOT NULL,
+            price REAL NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'UZS',
+            is_negotiable INTEGER NOT NULL DEFAULT 0,
+            condition TEXT NOT NULL,
+            brand TEXT NULL,
+            size TEXT NULL,
+            city TEXT NULL,
+            seller_name TEXT NOT NULL,
+            seller_phone TEXT NULL,
+            seller_telegram TEXT NULL,
+            status TEXT NOT NULL DEFAULT 'draft',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (category_id) REFERENCES market_categories (id) ON DELETE RESTRICT
+        )"""
+    )
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS market_item_images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (item_id) REFERENCES market_items (id) ON DELETE CASCADE
+        )"""
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_market_categories_active_sort ON market_categories (is_active, sort_order)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_market_items_status_cat_curr_price ON market_items (status, category_id, currency, price)"
+    )
+    await conn.execute("CREATE INDEX IF NOT EXISTS ix_market_items_condition ON market_items (condition)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS ix_market_items_brand ON market_items (brand)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS ix_market_items_city ON market_items (city)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS ix_market_items_created ON market_items (created_at DESC, id DESC)")
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_market_item_images_item_order ON market_item_images (item_id, sort_order)"
+    )
+
+
+async def _down_0003_market_tables(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP INDEX IF EXISTS ix_market_item_images_item_order")
+    await conn.execute("DROP INDEX IF EXISTS ix_market_items_created")
+    await conn.execute("DROP INDEX IF EXISTS ix_market_items_city")
+    await conn.execute("DROP INDEX IF EXISTS ix_market_items_brand")
+    await conn.execute("DROP INDEX IF EXISTS ix_market_items_condition")
+    await conn.execute("DROP INDEX IF EXISTS ix_market_items_status_cat_curr_price")
+    await conn.execute("DROP INDEX IF EXISTS ix_market_categories_active_sort")
+    await conn.execute("DROP TABLE IF EXISTS market_item_images")
+    await conn.execute("DROP TABLE IF EXISTS market_items")
+    await conn.execute("DROP TABLE IF EXISTS market_categories")
+
+
+MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], Callable[[aiosqlite.Connection], Awaitable[None]]]] = [
+    ("0001_drop_achievements", _up_0001_drop_achievements, _down_0001_drop_achievements),
+    ("0002_feed_tables", _up_0002_feed_tables, _down_0002_feed_tables),
+    ("0003_market_tables", _up_0003_market_tables, _down_0003_market_tables),
+]
+
+
+async def _ensure_migrations_table(conn: aiosqlite.Connection) -> None:
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    await conn.commit()
+
+
+async def run_migrations(conn: aiosqlite.Connection) -> List[str]:
+    await _ensure_migrations_table(conn)
+    async with conn.execute("SELECT version FROM schema_migrations") as cur:
+        applied = {row[0] for row in await cur.fetchall()}
+
+    newly_applied: List[str] = []
+    for version, up_fn, _ in MIGRATIONS:
+        if version in applied:
+            continue
+        await up_fn(conn)
+        await conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
+        await conn.commit()
+        newly_applied.append(version)
+        logger.info("Applied migration %s", version)
+    return newly_applied
+
+
+async def rollback_migration(conn: aiosqlite.Connection, target_version: str) -> bool:
+    await _ensure_migrations_table(conn)
+    async with conn.execute("SELECT version FROM schema_migrations WHERE version=?", (target_version,)) as cur:
+        if not await cur.fetchone():
+            return False
+    for version, _, down_fn in reversed(MIGRATIONS):
+        if version == target_version:
+            await down_fn(conn)
+            await conn.execute("DELETE FROM schema_migrations WHERE version=?", (version,))
+            await conn.commit()
+            logger.info("Rolled back migration %s", version)
+            return True
+    return False
+
+
+async def _cli_main() -> None:
+    import sys
+
+    db_path = os.path.join(os.path.dirname(__file__), "users.db")
+    action = sys.argv[1] if len(sys.argv) > 1 else "upgrade"
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.execute("PRAGMA foreign_keys = ON;")
+        if action == "upgrade":
+            applied = await run_migrations(conn)
+            print("Applied:", applied or "none (up to date)")
+        elif action == "downgrade" and len(sys.argv) > 2:
+            ok = await rollback_migration(conn, sys.argv[2])
+            print("Rolled back:" if ok else "Not found:", sys.argv[2])
+        else:
+            print("Usage: python -m database.migrations [upgrade | downgrade <version>]")
+
+
+if __name__ == "__main__":
+    asyncio.run(_cli_main())

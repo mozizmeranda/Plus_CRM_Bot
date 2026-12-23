@@ -15,7 +15,6 @@ class StudentCreate(BaseModel):
     notes: Optional[str] = None
     coach_comment: Optional[str] = None
     skill_level: Optional[str] = None
-    skills_json: Optional[Dict[str, Optional[int]]] = None
 
 
 class StudentUpdate(BaseModel):
@@ -29,7 +28,6 @@ class StudentUpdate(BaseModel):
     notes: Optional[str] = None
     coach_comment: Optional[str] = None
     skill_level: Optional[str] = None
-    skills_json: Optional[Dict[str, Optional[int]]] = None
     polls_enabled: Optional[bool] = None
 
 
@@ -123,14 +121,3 @@ class StudentPanelAttendanceRequest(BaseModel):
         if not self.single_event_id and not self.recurring_event_id:
             raise ValueError("Either single_event_id or recurring_event_id is required")
         return self
-
-
-class SkillRatingItem(BaseModel):
-    skill_key: str
-    value: int = Field(..., ge=1, le=10)
-    comment: Optional[str] = None
-
-
-class SkillRatingsCreate(BaseModel):
-    rated_at: date
-    ratings: List[SkillRatingItem] = Field(..., min_length=1)

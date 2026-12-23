@@ -13,6 +13,8 @@ from datetime import date as date_type
 from zoneinfo import ZoneInfo
 from calendar_api.grid_utils import _build_cancelled_pairs, _build_grid
 from database.crm_db import CRMDbMixin, run_crm_migrations
+from database.feed_market_db import FeedMarketDbMixin
+from database.migrations import run_migrations
 
 logger = logging.getLogger(__name__)
 tashkent_tz = ZoneInfo("Asia/Tashkent")
@@ -40,7 +42,7 @@ def serialized_transaction(func):
     return wrapper
 
 
-class Database(CRMDbMixin):
+class Database(CRMDbMixin, FeedMarketDbMixin):
 
     def __init__(self, db_name: str = "users.db"):
         self.path_to_db = os.path.join(os.path.dirname(__file__), db_name)
@@ -53,6 +55,7 @@ class Database(CRMDbMixin):
         await self.connection.execute("PRAGMA foreign_keys = ON;")
         await self.connection.execute("PRAGMA busy_timeout = 5000;")
         await run_crm_migrations(self.connection)
+        await run_migrations(self.connection)
 
     async def close(self):
         """Закрывает соединение"""

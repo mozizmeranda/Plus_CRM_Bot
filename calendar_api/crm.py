@@ -14,7 +14,6 @@ from config.crm import (
     GroupCreate,
     GroupUpdate,
     PollRulesUpdate,
-    SkillRatingsCreate,
     StudentCreate,
     StudentPanelAttendanceRequest,
     StudentPanelSettingsUpdate,
@@ -69,7 +68,6 @@ async def create_student(
         notes=body.notes,
         coach_comment=body.coach_comment,
         skill_level=body.skill_level,
-        skills_json=body.skills_json,
     )
 
 
@@ -420,77 +418,3 @@ async def student_panel_attendance(
         )
 
     return att
-
-
-@router.get("/student-panel/progress")
-async def get_student_panel_progress(
-    from_date: Optional[date] = Query(default=None),
-    to_date: Optional[date] = Query(default=None),
-    telegram_id: int = Header(..., alias="X-Telegram-Id"),
-):
-    stu = await db.get_crm_student_by_telegram(telegram_id)
-    if not stu:
-        raise HTTPException(status_code=404, detail="Student profile not found")
-    return await db.get_student_progress_data(
-        stu["id"],
-        from_date=from_date.isoformat() if from_date else None,
-        to_date=to_date.isoformat() if to_date else None,
-    )
-
-
-# ─── 6. Skills & Skill Ratings ───────────────────────────────────────────────
-
-@router.get("/skills")
-async def list_skills():
-    return await db.get_active_skills()
-
-
-@router.post("/students/{student_id}/skill-ratings")
-async def save_student_skill_ratings(
-    student_id: int,
-    body: SkillRatingsCreate,
-    telegram_id: int = Header(..., alias="X-Telegram-Id"),
-):
-    await _require_student_access(student_id, telegram_id)
-    today = datetime.now(tashkent_tz).date()
-    if body.rated_at > today:
-        raise HTTPException(status_code=422, detail="rated_at cannot be in the future")
-
-    active_keys = {s["key"] for s in await db.get_active_skills()}
-    for item in body.ratings:
-        if item.skill_key not in active_keys:
-            raise HTTPException(status_code=422, detail=f"Unknown or inactive skill_key: {item.skill_key}")
-
-    return await db.save_skill_ratings(
-        student_id=student_id,
-        rated_at=body.rated_at.isoformat(),
-        ratings=[r.model_dump() for r in body.ratings],
-        created_by=telegram_id,
-    )
-
-
-@router.get("/students/{student_id}/skill-ratings")
-async def get_student_skill_ratings(
-    student_id: int,
-    from_date: Optional[date] = Query(default=None),
-    to_date: Optional[date] = Query(default=None),
-    telegram_id: int = Header(..., alias="X-Telegram-Id"),
-):
-    await _require_student_access(student_id, telegram_id)
-    return await db.get_skill_ratings_history(
-        student_id=student_id,
-        from_date=from_date.isoformat() if from_date else None,
-        to_date=to_date.isoformat() if to_date else None,
-    )
-
-
-@router.delete("/skill-ratings/{rating_id}")
-async def delete_student_skill_rating(
-    rating_id: int,
-    telegram_id: int = Header(..., alias="X-Telegram-Id"),
-):
-    existing = await db.get_skill_rating_by_id(rating_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail="Skill rating not found")
-    await _require_student_access(existing["student_id"], telegram_id)
-    return await db.delete_skill_rating(rating_id)
