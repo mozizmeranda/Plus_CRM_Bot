@@ -8,13 +8,14 @@ from zoneinfo import ZoneInfo
 from aiogram.types import BufferedInputFile
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 
-from calendar_api.auth import get_all_content_admin_ids, require_content_admin
+from calendar_api.auth import get_all_content_admin_ids, is_user_admin, require_content_admin
 from calendar_api.crm_scheduler import _send_tg_message, notify_trainer_attendance_change
 from calendar_api.excel_export import build_finance_workbook
 from calendar_api.helpers import require_calendar_access
 from config.crm import (
     AttendanceUpsert,
     CalendarMemberUpdate,
+    CalendarUserAdminUpdate,
     ClubExpenseCreate,
     GroupCreate,
     GroupUpdate,
@@ -648,9 +649,31 @@ async def send_finance_excel_to_admins(
 @router.get("/trainers")
 async def list_trainers(
     calendar_id: Optional[str] = Query(default=None),
+    include_non_trainers: bool = Query(default=False, description="Включать ли пользователей с is_trainer=false"),
     telegram_id: int = Header(..., alias="X-Telegram-Id"),
 ):
-    return await db.list_trainers(calendar_id=calendar_id)
+    return await db.list_trainers(calendar_id=calendar_id, only_trainers=not include_non_trainers)
+
+
+@router.get("/users")
+async def list_all_calendar_users(telegram_id: int = Header(..., alias="X-Telegram-Id")):
+    if not await is_user_admin(telegram_id):
+        raise HTTPException(status_code=403, detail="Access denied: admin role required")
+    return await db.get_all_calendar_users()
+
+
+@router.patch("/users/{target_telegram_id}")
+async def admin_update_calendar_user(
+    target_telegram_id: int,
+    body: CalendarUserAdminUpdate,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    if not await is_user_admin(telegram_id):
+        raise HTTPException(status_code=403, detail="Access denied: admin role required")
+    updated = await db.update_calendar_user_by_admin(target_telegram_id, body.model_dump(exclude_unset=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found")
+    return updated
 
 
 @router.get("/calendars/{calendar_id}/members")

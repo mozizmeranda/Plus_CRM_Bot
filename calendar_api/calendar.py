@@ -356,6 +356,7 @@ async def create_calendar_user(user: CreateUser):
         bio=user.bio,
         photo_url=user.photo_url,
         is_independent=user.is_independent,
+        is_trainer=user.is_trainer,
     )
     return created_user
 

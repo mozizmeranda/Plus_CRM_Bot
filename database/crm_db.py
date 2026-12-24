@@ -860,10 +860,12 @@ class CRMDbMixin:
 
     # ── Trainers & Calendar Members ──────────────────────────────────────────
 
-    async def list_trainers(self, calendar_id: Optional[str] = None) -> List[dict]:
+    async def list_trainers(self, calendar_id: Optional[str] = None, only_trainers: bool = True) -> List[dict]:
+        where_sql = "WHERE COALESCE(is_trainer, 0) = 1" if only_trainers else ""
         users = await self.execute(
-            """SELECT telegram_id, username, full_name, phone, bio, photo_url, COALESCE(is_independent, 0), created_at
-               FROM calendar_users ORDER BY full_name""",
+            f"""SELECT telegram_id, username, full_name, phone, bio, photo_url,
+                       COALESCE(is_independent, 0), COALESCE(is_trainer, 0), created_at
+                FROM calendar_users {where_sql} ORDER BY full_name""",
             fetchall=True,
         ) or []
         member_map: Dict[int, dict] = {}
@@ -890,7 +892,8 @@ class CRMDbMixin:
                 "bio": u[4],
                 "photo_url": u[5],
                 "is_independent": bool(u[6]),
-                "created_at": u[7],
+                "is_trainer": bool(u[7]),
+                "created_at": u[8],
             }
             if calendar_id:
                 mem = member_map.get(u[0])
@@ -905,7 +908,8 @@ class CRMDbMixin:
         rows = await self.execute(
             """SELECT cm.calendar_id, cm.telegram_id, cm.role,
                       COALESCE(cm.can_edit_schedule, 1), COALESCE(cm.employment_type, 'club'),
-                      cu.username, cu.full_name, cu.phone, cu.bio, cu.photo_url, COALESCE(cu.is_independent, 0)
+                      cu.username, cu.full_name, cu.phone, cu.bio, cu.photo_url,
+                      COALESCE(cu.is_independent, 0), COALESCE(cu.is_trainer, 0)
                FROM calendar_members cm
                JOIN calendar_users cu ON cu.telegram_id = cm.telegram_id
                WHERE cm.calendar_id=?
@@ -926,6 +930,7 @@ class CRMDbMixin:
                 "bio": r[8],
                 "photo_url": r[9],
                 "is_independent": bool(r[10]),
+                "is_trainer": bool(r[11]),
             }
             for r in rows
         ]
@@ -1241,7 +1246,7 @@ class CRMDbMixin:
             if is_trainer
             else None
         )
-        all_trainers = await self.list_trainers()
+        all_trainers = await self.list_trainers(only_trainers=True)
         self_practice = {"enabled": True, "url": config.MINI_APP_URL}
 
         student = await self.get_crm_student_by_telegram(telegram_id)

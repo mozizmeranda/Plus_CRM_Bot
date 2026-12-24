@@ -69,6 +69,16 @@ class PauseSubscriptionRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=500)
 
 
+class CalendarUserAdminUpdate(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    username: Optional[str] = Field(default=None, max_length=255)
+    phone: Optional[str] = None
+    bio: Optional[str] = None
+    photo_url: Optional[str] = None
+    is_independent: Optional[bool] = None
+    is_trainer: Optional[bool] = None
+
+
 class VoidPaymentRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=500, description="Причина отмены (обязательно)")
 

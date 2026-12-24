@@ -28,6 +28,7 @@ class CreateUser(BaseModel):
     bio: Optional[str] = None
     photo_url: Optional[str] = None
     is_independent: bool = False
+    is_trainer: bool = False
 
 
 class CalendarMembers(BaseModel):

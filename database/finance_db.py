@@ -534,6 +534,8 @@ class FinanceDbMixin:
 
         result = []
         for m in members:
+            if m["role"] == "admin" and not m.get("is_trainer", False):
+                continue
             tid = m["telegram_id"]
             emp_type = m["employment_type"]
             if emp_type == "rent" or m["is_independent"]:

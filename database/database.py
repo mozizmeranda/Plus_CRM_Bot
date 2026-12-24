@@ -767,7 +767,7 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
 
     async def get_user(self, telegram_id: int) -> Optional[dict]:
         sql = """SELECT telegram_id, username, full_name, phone, bio, photo_url,
-                        COALESCE(is_independent, 0), created_at
+                        COALESCE(is_independent, 0), COALESCE(is_trainer, 0), created_at
                  FROM calendar_users WHERE telegram_id=?"""
         params = (telegram_id,)
         try:
@@ -782,7 +782,8 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
                 "bio": row[4],
                 "photo_url": row[5],
                 "is_independent": bool(row[6]),
-                "created_at": row[7],
+                "is_trainer": bool(row[7]),
+                "created_at": row[8],
             }
         except Exception:
             logger.exception("get_user failed: telegram_id=%s", telegram_id)
@@ -790,7 +791,7 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
 
     async def get_all_calendar_users(self) -> List[dict]:
         sql = """SELECT telegram_id, username, full_name, phone, bio, photo_url,
-                        COALESCE(is_independent, 0), created_at
+                        COALESCE(is_independent, 0), COALESCE(is_trainer, 0), created_at
                  FROM calendar_users"""
         try:
             rows = await self.execute(sql, fetchall=True)
@@ -805,7 +806,8 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
                     "bio": r[4],
                     "photo_url": r[5],
                     "is_independent": bool(r[6]),
-                    "created_at": r[7],
+                    "is_trainer": bool(r[7]),
+                    "created_at": r[8],
                 }
                 for r in rows
             ]
@@ -823,25 +825,54 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
             bio: Optional[str] = None,
             photo_url: Optional[str] = None,
             is_independent: bool = False,
+            is_trainer: bool = False,
     ) -> Optional[dict]:
         sql = """
-            INSERT INTO calendar_users (telegram_id, username, full_name, phone, bio, photo_url, is_independent)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO calendar_users (telegram_id, username, full_name, phone, bio, photo_url, is_independent, is_trainer)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(telegram_id) DO UPDATE SET
                 username=excluded.username,
                 full_name=excluded.full_name,
                 phone=COALESCE(excluded.phone, calendar_users.phone),
                 bio=COALESCE(excluded.bio, calendar_users.bio),
                 photo_url=COALESCE(excluded.photo_url, calendar_users.photo_url),
-                is_independent=excluded.is_independent
+                is_independent=excluded.is_independent,
+                is_trainer=excluded.is_trainer
         """
-        params = (telegram_id, username, full_name, phone, bio, photo_url, 1 if is_independent else 0)
+        params = (
+            telegram_id, username, full_name, phone, bio, photo_url,
+            1 if is_independent else 0, 1 if is_trainer else 0,
+        )
         try:
             await self.execute(sql, parameters=params, commit=True)
             return await self.get_user(telegram_id)
         except Exception:
             logger.exception("create_user failed: telegram_id=%s", telegram_id)
             return None
+
+    @serialized_transaction
+    async def update_calendar_user_by_admin(self, target_telegram_id: int, data: dict) -> Optional[dict]:
+        existing = await self.get_user(target_telegram_id)
+        if not existing:
+            return None
+        updates = []
+        params = []
+        for f in ("full_name", "username", "phone", "bio", "photo_url"):
+            if f in data:
+                updates.append(f"{f}=?")
+                params.append(data[f])
+        for bf in ("is_independent", "is_trainer"):
+            if bf in data and data[bf] is not None:
+                updates.append(f"{bf}=?")
+                params.append(1 if data[bf] else 0)
+        if updates:
+            params.append(target_telegram_id)
+            await self.execute(
+                f"UPDATE calendar_users SET {', '.join(updates)} WHERE telegram_id=?",
+                tuple(params),
+                commit=True,
+            )
+        return await self.get_user(target_telegram_id)
 
     @serialized_transaction
     async def delete_user(self, telegram_id: int) -> bool:

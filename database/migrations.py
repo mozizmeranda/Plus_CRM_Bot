@@ -384,12 +384,29 @@ async def _down_0006_subscriptions_groups_pause(conn: aiosqlite.Connection) -> N
             pass
 
 
+async def _up_0007_calendar_users_is_trainer(conn: aiosqlite.Connection) -> None:
+    try:
+        await conn.execute(
+            "ALTER TABLE calendar_users ADD COLUMN is_trainer INTEGER NOT NULL DEFAULT 0"
+        )
+    except Exception:
+        pass
+
+
+async def _down_0007_calendar_users_is_trainer(conn: aiosqlite.Connection) -> None:
+    try:
+        await conn.execute("ALTER TABLE calendar_users DROP COLUMN is_trainer")
+    except Exception:
+        pass
+
+
 MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], Callable[[aiosqlite.Connection], Awaitable[None]]]] = [
     ("0002_feed_tables", _up_0002_feed_tables, _down_0002_feed_tables),
     ("0003_market_tables", _up_0003_market_tables, _down_0003_market_tables),
     ("0004_market_trusted_seller", _up_0004_market_trusted_seller, _down_0004_market_trusted_seller),
     ("0005_finance_and_content_admins", _up_0005_finance_and_content_admins, _down_0005_finance_and_content_admins),
     ("0006_subscriptions_groups_pause", _up_0006_subscriptions_groups_pause, _down_0006_subscriptions_groups_pause),
+    ("0007_calendar_users_is_trainer", _up_0007_calendar_users_is_trainer, _down_0007_calendar_users_is_trainer),
 ]
 
 
