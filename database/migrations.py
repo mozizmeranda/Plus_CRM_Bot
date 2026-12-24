@@ -337,11 +337,59 @@ async def _down_0005_finance_and_content_admins(conn: aiosqlite.Connection) -> N
     await conn.execute("DROP TABLE IF EXISTS content_admins")
 
 
+async def _up_0006_subscriptions_groups_pause(conn: aiosqlite.Connection) -> None:
+    stu_alters = [
+        "ALTER TABLE crm_students ADD COLUMN subscription_start_date DATE NULL",
+        "ALTER TABLE crm_students ADD COLUMN billing_type TEXT NOT NULL DEFAULT 'subscription'",
+        "ALTER TABLE crm_students ADD COLUMN paused_at DATE NULL",
+        "ALTER TABLE crm_students ADD COLUMN pause_reason TEXT NULL",
+    ]
+    for stmt in stu_alters:
+        try:
+            await conn.execute(stmt)
+        except Exception:
+            pass
+
+    pay_alters = [
+        "ALTER TABLE crm_student_payments ADD COLUMN subscription_start_date DATE NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN prev_subscription_start_date DATE NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN group_id INTEGER NULL",
+    ]
+    for stmt in pay_alters:
+        try:
+            await conn.execute(stmt)
+        except Exception:
+            pass
+
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_crm_students_billing_status ON crm_students (billing_type, status)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_crm_stu_payments_group ON crm_student_payments (group_id)"
+    )
+
+
+async def _down_0006_subscriptions_groups_pause(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP INDEX IF EXISTS ix_crm_stu_payments_group")
+    await conn.execute("DROP INDEX IF EXISTS ix_crm_students_billing_status")
+    for col in ("group_id", "prev_subscription_start_date", "subscription_start_date"):
+        try:
+            await conn.execute(f"ALTER TABLE crm_student_payments DROP COLUMN {col}")
+        except Exception:
+            pass
+    for col in ("pause_reason", "paused_at", "billing_type", "subscription_start_date"):
+        try:
+            await conn.execute(f"ALTER TABLE crm_students DROP COLUMN {col}")
+        except Exception:
+            pass
+
+
 MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], Callable[[aiosqlite.Connection], Awaitable[None]]]] = [
     ("0002_feed_tables", _up_0002_feed_tables, _down_0002_feed_tables),
     ("0003_market_tables", _up_0003_market_tables, _down_0003_market_tables),
     ("0004_market_trusted_seller", _up_0004_market_trusted_seller, _down_0004_market_trusted_seller),
     ("0005_finance_and_content_admins", _up_0005_finance_and_content_admins, _down_0005_finance_and_content_admins),
+    ("0006_subscriptions_groups_pause", _up_0006_subscriptions_groups_pause, _down_0006_subscriptions_groups_pause),
 ]
 
 

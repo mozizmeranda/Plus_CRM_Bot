@@ -253,7 +253,18 @@ class CRMDbMixin:
             "last_notif_3d_date": r[15],
             "created_by": r[16],
             "created_at": r[17],
+            "subscription_start_date": r[18],
+            "billing_type": r[19] or "subscription",
+            "paused_at": r[20],
+            "pause_reason": r[21],
         }
+
+    _STUDENT_SELECT_COLS = """id, full_name, phone, telegram_id, invite_token, status,
+                              next_payment_date, payment_amount, trainer_id, calendar_id,
+                              notes, coach_comment, skill_level, polls_enabled,
+                              last_notif_7d_date, last_notif_3d_date, created_by, created_at,
+                              subscription_start_date, COALESCE(billing_type, 'subscription'),
+                              paused_at, pause_reason"""
 
     # ── Permissions & Privacy ────────────────────────────────────────────────
 
@@ -312,11 +323,7 @@ class CRMDbMixin:
 
     async def get_crm_student(self, student_id: int) -> Optional[dict]:
         row = await self.execute(
-            """SELECT id, full_name, phone, telegram_id, invite_token, status,
-                      next_payment_date, payment_amount, trainer_id, calendar_id,
-                      notes, coach_comment, skill_level, polls_enabled,
-                      last_notif_7d_date, last_notif_3d_date, created_by, created_at
-               FROM crm_students WHERE id=?""",
+            f"SELECT {self._STUDENT_SELECT_COLS} FROM crm_students WHERE id=?",
             (student_id,),
             fetchone=True,
         )
@@ -324,11 +331,7 @@ class CRMDbMixin:
 
     async def get_crm_student_by_telegram(self, telegram_id: int) -> Optional[dict]:
         row = await self.execute(
-            """SELECT id, full_name, phone, telegram_id, invite_token, status,
-                      next_payment_date, payment_amount, trainer_id, calendar_id,
-                      notes, coach_comment, skill_level, polls_enabled,
-                      last_notif_7d_date, last_notif_3d_date, created_by, created_at
-               FROM crm_students WHERE telegram_id=?""",
+            f"SELECT {self._STUDENT_SELECT_COLS} FROM crm_students WHERE telegram_id=?",
             (telegram_id,),
             fetchone=True,
         )
@@ -340,6 +343,8 @@ class CRMDbMixin:
         created_by: int,
         phone: Optional[str] = None,
         status: Optional[str] = None,
+        billing_type: str = "subscription",
+        subscription_start_date: Optional[str] = None,
         next_payment_date: Optional[str] = None,
         payment_amount: Optional[float] = None,
         trainer_id: Optional[int] = None,
@@ -350,17 +355,23 @@ class CRMDbMixin:
     ) -> dict:
         token = secrets.token_urlsafe(12)
         eff_trainer = trainer_id if trainer_id is not None else created_by
+        if billing_type == "per_session":
+            subscription_start_date = None
+            next_payment_date = None
         async with self._tx_lock:
             await self.connection.execute(
                 """INSERT INTO crm_students
-                   (full_name, phone, invite_token, status, next_payment_date, payment_amount,
+                   (full_name, phone, invite_token, status, billing_type,
+                    subscription_start_date, next_payment_date, payment_amount,
                     trainer_id, calendar_id, notes, coach_comment, skill_level, created_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     full_name,
                     phone,
                     token,
                     status,
+                    billing_type,
+                    subscription_start_date,
                     next_payment_date,
                     payment_amount,
                     eff_trainer,
@@ -382,9 +393,15 @@ class CRMDbMixin:
         if not old:
             return None
 
+        eff_billing = data.get("billing_type") or old.get("billing_type", "subscription")
+        if eff_billing == "per_session":
+            data["subscription_start_date"] = None
+            data["next_payment_date"] = None
+
         allowed = {
-            "full_name", "phone", "status", "next_payment_date", "payment_amount",
-            "trainer_id", "calendar_id", "notes", "coach_comment", "skill_level", "polls_enabled",
+            "full_name", "phone", "status", "billing_type", "subscription_start_date",
+            "next_payment_date", "payment_amount", "trainer_id", "calendar_id",
+            "notes", "coach_comment", "skill_level", "polls_enabled",
         }
         updates = []
         params = []
@@ -395,6 +412,10 @@ class CRMDbMixin:
                     params.append(1 if v else 0)
                 else:
                     params.append(v)
+
+        if "next_payment_date" in data and data["next_payment_date"] != old.get("next_payment_date"):
+            updates.append("last_notif_7d_date=NULL")
+            updates.append("last_notif_3d_date=NULL")
 
         if updates:
             params.append(student_id)
@@ -418,18 +439,23 @@ class CRMDbMixin:
         requester_id: int,
         q: str = "",
         calendar_id: Optional[str] = None,
+        status: Optional[str] = None,
+        billing_type: Optional[str] = None,
         limit: int = 30,
     ) -> List[dict]:
-        sql = """SELECT id, full_name, phone, telegram_id, invite_token, status,
-                        next_payment_date, payment_amount, trainer_id, calendar_id,
-                        notes, coach_comment, skill_level, polls_enabled,
-                        last_notif_7d_date, last_notif_3d_date, created_by, created_at
-                 FROM crm_students"""
+        where_parts = []
         params: list = []
         if calendar_id:
-            sql += " WHERE (calendar_id=? OR calendar_id IS NULL)"
+            where_parts.append("(calendar_id=? OR calendar_id IS NULL)")
             params.append(calendar_id)
-        sql += " ORDER BY full_name ASC"
+        if status:
+            where_parts.append("status=?")
+            params.append(status)
+        if billing_type:
+            where_parts.append("COALESCE(billing_type, 'subscription')=?")
+            params.append(billing_type)
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        sql = f"SELECT {self._STUDENT_SELECT_COLS} FROM crm_students {where_sql} ORDER BY full_name ASC"
 
         rows = await self.execute(sql, tuple(params), fetchall=True) or []
         q_norm = q.strip().casefold()
@@ -597,13 +623,14 @@ class CRMDbMixin:
         today = datetime.now(tashkent_tz).date()
         cutoff = (today + timedelta(days=days_ahead)).isoformat()
 
-        sql = """SELECT id, full_name, phone, telegram_id, invite_token, status,
-                        next_payment_date, payment_amount, trainer_id, calendar_id,
-                        notes, coach_comment, skill_level, polls_enabled,
-                        last_notif_7d_date, last_notif_3d_date, created_by, created_at
-                 FROM crm_students
-                 WHERE (next_payment_date IS NOT NULL AND next_payment_date <= ?)
-                    OR status = 'waiting_for_payment'"""
+        sql = f"""SELECT {self._STUDENT_SELECT_COLS}
+                  FROM crm_students
+                  WHERE COALESCE(billing_type, 'subscription') != 'per_session'
+                    AND COALESCE(status, '') NOT IN ('paused', 'archived')
+                    AND (
+                        (next_payment_date IS NOT NULL AND next_payment_date <= ?)
+                        OR status = 'waiting_for_payment'
+                    )"""
         params: list = [cutoff]
         if calendar_id:
             sql += " AND (calendar_id=? OR calendar_id IS NULL)"
@@ -693,8 +720,11 @@ class CRMDbMixin:
         self, trainer_id: int, from_date: Optional[str] = None, to_date: Optional[str] = None
     ) -> dict:
         sql = """SELECT p.id, p.student_id, s.full_name, p.calendar_id, p.amount, p.paid_at,
-                        p.next_payment_date, p.comment, p.student_comment, p.admin_comment,
-                        p.payment_method, p.created_at
+                        p.subscription_start_date, p.next_payment_date, p.group_id,
+                        p.comment, p.student_comment, p.admin_comment,
+                        p.payment_method, p.created_at,
+                        COALESCE((SELECT SUM(r.amount) FROM crm_refunds r
+                                  WHERE r.student_payment_id = p.id AND r.status = 'active'), 0) as refunded_amount
                  FROM crm_student_payments p
                  LEFT JOIN crm_students s ON s.id = p.student_id
                  WHERE p.trainer_id=? AND COALESCE(p.status, 'active')='active'"""
@@ -716,18 +746,25 @@ class CRMDbMixin:
                 "calendar_id": r[3],
                 "amount": r[4],
                 "paid_at": r[5],
-                "next_payment_date": r[6],
-                "comment": r[7],
-                "student_comment": r[8],
-                "admin_comment": r[9],
-                "payment_method": r[10],
-                "created_at": r[11],
+                "subscription_start_date": r[6],
+                "next_payment_date": r[7],
+                "group_id": r[8],
+                "comment": r[9],
+                "student_comment": r[10],
+                "admin_comment": r[11],
+                "payment_method": r[12],
+                "created_at": r[13],
+                "refunded_amount": r[14],
             }
             for r in rows
         ]
+        gross = sum(p["amount"] or 0 for p in payments)
+        refunded = sum(p["refunded_amount"] or 0 for p in payments)
         return {
             "trainer_id": trainer_id,
-            "total_earned": sum(p["amount"] or 0 for p in payments),
+            "total_earned": gross - refunded,
+            "gross_earned": gross,
+            "refunded_total": refunded,
             "payments_count": len(payments),
             "payments": payments,
         }
@@ -1153,7 +1190,9 @@ class CRMDbMixin:
                 """SELECT s.id, s.full_name, s.phone, s.telegram_id, s.invite_token, s.status,
                           s.next_payment_date, s.payment_amount, s.trainer_id, s.calendar_id,
                           s.notes, s.coach_comment, s.skill_level, s.polls_enabled,
-                          s.last_notif_7d_date, s.last_notif_3d_date, s.created_by, s.created_at
+                          s.last_notif_7d_date, s.last_notif_3d_date, s.created_by, s.created_at,
+                          s.subscription_start_date, COALESCE(s.billing_type, 'subscription'),
+                          s.paused_at, s.pause_reason
                    FROM crm_group_members gm
                    JOIN crm_students s ON s.id = gm.student_id
                    WHERE gm.group_id=?""",
@@ -1240,12 +1279,20 @@ class CRMDbMixin:
                 pass
         if student.get("status") == "waiting_for_payment":
             indicator_color = "red"
+        if student.get("status") == "paused":
+            indicator_color = "paused"
+        if student.get("billing_type") == "per_session":
+            indicator_color = "none"
 
         payment_info = {
+            "billing_type": student.get("billing_type", "subscription"),
+            "subscription_start_date": student.get("subscription_start_date"),
             "next_payment_date": npd_str,
             "days_left": days_left,
             "indicator_color": indicator_color,
             "status": student.get("status"),
+            "paused_at": student.get("paused_at"),
+            "pause_reason": student.get("pause_reason"),
             "payment_amount": student.get("payment_amount"),
         }
 

@@ -8,6 +8,8 @@ class StudentCreate(BaseModel):
     full_name: str = Field(..., min_length=1)
     phone: Optional[str] = None
     status: Optional[str] = None
+    billing_type: Literal["subscription", "per_session"] = "subscription"
+    subscription_start_date: Optional[date] = None
     next_payment_date: Optional[date] = None
     payment_amount: Optional[float] = None
     trainer_id: Optional[int] = None
@@ -21,6 +23,8 @@ class StudentUpdate(BaseModel):
     full_name: Optional[str] = Field(default=None, min_length=1)
     phone: Optional[str] = None
     status: Optional[str] = None
+    billing_type: Optional[Literal["subscription", "per_session"]] = None
+    subscription_start_date: Optional[date] = None
     next_payment_date: Optional[date] = None
     payment_amount: Optional[float] = None
     trainer_id: Optional[int] = None
@@ -49,7 +53,9 @@ class GroupUpdate(BaseModel):
 
 class StudentPaymentUpdate(BaseModel):
     payment_made: bool = False
+    subscription_start_date: Optional[date] = None
     next_payment_date: Optional[date] = None
+    group_id: Optional[int] = None
     amount: Optional[float] = None
     status: Optional[str] = None
     comment: Optional[str] = None
@@ -57,6 +63,10 @@ class StudentPaymentUpdate(BaseModel):
     admin_comment: Optional[str] = None
     payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
     paid_at: Optional[date] = None
+
+
+class PauseSubscriptionRequest(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class VoidPaymentRequest(BaseModel):

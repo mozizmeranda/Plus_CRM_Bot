@@ -221,21 +221,24 @@ async def process_payment_notifications() -> None:
     today_str = today.isoformat()
 
     rows = await db.execute(
-        """SELECT id, full_name, telegram_id, next_payment_date, payment_amount, trainer_id,
+        """SELECT id, full_name, telegram_id, next_payment_date, payment_amount,
                   status, last_notif_7d_date, last_notif_3d_date
            FROM crm_students
-           WHERE next_payment_date IS NOT NULL AND COALESCE(status, '') != 'archived'""",
+           WHERE next_payment_date IS NOT NULL
+             AND COALESCE(billing_type, 'subscription') != 'per_session'
+             AND COALESCE(status, '') NOT IN ('archived', 'paused')""",
         fetchall=True,
     ) or []
 
-    for stu_id, full_name, tg_id, npd_str, amount, trainer_id, status_val, n7, n3 in rows:
+    for stu_id, full_name, tg_id, npd_str, amount, status_val, n7, n3 in rows:
         try:
             npd = datetime.strptime(npd_str, "%Y-%m-%d").date()
         except Exception:
             continue
         days_left = (npd - today).days
 
-        if 3 < days_left <= 7 and n7 != today_str:
+        # 1-е уведомление (за 4..7 дней) — только 1 раз за цикл
+        if 3 < days_left <= 7 and not n7:
             async with db._tx_lock:
                 await db.connection.execute(
                     "UPDATE crm_students SET last_notif_7d_date=? WHERE id=?",
@@ -247,7 +250,8 @@ async def process_payment_notifications() -> None:
                     tg_id,
                     f"💳 Напоминание об оплате: до следующей оплаты ({npd_str}) осталось {days_left} дн.",
                 )
-        elif days_left <= 3 and n3 != today_str:
+        # 2-е уведомление (за <=3 дня) — только 1 раз за цикл; тренеру/админу не пишем
+        elif days_left <= 3 and not n3:
             async with db._tx_lock:
                 await db.connection.execute(
                     "UPDATE crm_students SET status='waiting_for_payment', last_notif_3d_date=? WHERE id=?",
@@ -258,11 +262,6 @@ async def process_payment_notifications() -> None:
                 await _send_tg_message(
                     tg_id,
                     f"⚠️ Напоминание об оплате: срок оплаты ({npd_str}) наступает через {max(days_left, 0)} дн.",
-                )
-            if trainer_id:
-                await _send_tg_message(
-                    trainer_id,
-                    f"💳 У ученика {full_name} подходит срок оплаты ({npd_str}). Статус переведён в «Ожидает оплаты».",
                 )
 
 

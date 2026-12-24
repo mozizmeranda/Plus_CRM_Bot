@@ -18,6 +18,7 @@ from config.crm import (
     ClubExpenseCreate,
     GroupCreate,
     GroupUpdate,
+    PauseSubscriptionRequest,
     PollRulesUpdate,
     RefundCreate,
     SalaryPayoutCreate,
@@ -55,10 +56,19 @@ async def _require_student_access(student_id: int, telegram_id: int) -> dict:
 async def search_students(
     q: str = Query(default=""),
     calendar_id: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    billing_type: Optional[str] = Query(default=None),
     limit: int = Query(default=30, ge=1, le=200),
     telegram_id: int = Header(..., alias="X-Telegram-Id"),
 ):
-    return await db.search_crm_students(telegram_id, q=q, calendar_id=calendar_id, limit=limit)
+    return await db.search_crm_students(
+        telegram_id,
+        q=q,
+        calendar_id=calendar_id,
+        status=status,
+        billing_type=billing_type,
+        limit=limit,
+    )
 
 
 @router.post("/students", status_code=201)
@@ -71,6 +81,8 @@ async def create_student(
         created_by=telegram_id,
         phone=body.phone,
         status=body.status,
+        billing_type=body.billing_type,
+        subscription_start_date=body.subscription_start_date.isoformat() if body.subscription_start_date else None,
         next_payment_date=body.next_payment_date.isoformat() if body.next_payment_date else None,
         payment_amount=body.payment_amount,
         trainer_id=body.trainer_id,
@@ -97,6 +109,8 @@ async def update_student(
 ):
     await _require_student_access(student_id, telegram_id)
     data = body.model_dump(exclude_unset=True)
+    if "subscription_start_date" in data and data["subscription_start_date"] is not None:
+        data["subscription_start_date"] = data["subscription_start_date"].isoformat()
     if "next_payment_date" in data and data["next_payment_date"] is not None:
         data["next_payment_date"] = data["next_payment_date"].isoformat()
     updated = await db.update_crm_student(student_id, data)
@@ -204,8 +218,11 @@ async def update_student_payment(
     res = await db.record_student_payment_v2(
         student_id=student_id,
         payment_made=body.payment_made,
+        subscription_start_date=body.subscription_start_date.isoformat() if body.subscription_start_date else None,
+        update_subscription_start_date=("subscription_start_date" in fields_set),
         next_payment_date=body.next_payment_date.isoformat() if body.next_payment_date else None,
         update_next_payment_date=("next_payment_date" in fields_set),
+        group_id=body.group_id,
         amount=body.amount,
         status_val=body.status,
         comment=body.comment,
@@ -233,6 +250,31 @@ async def update_student_payment(
             await notify_admin("update_student_payment_notify", traceback.format_exc(), {"student_id": student_id})
 
     return updated_stu
+
+
+@router.post("/students/{student_id}/pause")
+async def pause_student_subscription(
+    student_id: int,
+    body: Optional[PauseSubscriptionRequest] = None,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_student_access(student_id, telegram_id)
+    res = await db.pause_student_subscription(student_id, reason=body.reason if body else None)
+    if res["status"] == "per_session":
+        raise HTTPException(status_code=422, detail="Cannot pause a per_session student")
+    return res["student"]
+
+
+@router.post("/students/{student_id}/resume")
+async def resume_student_subscription(
+    student_id: int,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_student_access(student_id, telegram_id)
+    res = await db.resume_student_subscription(student_id)
+    if res["status"] == "not_paused":
+        raise HTTPException(status_code=409, detail="Student subscription is not paused")
+    return res
 
 
 @router.get("/students/{student_id}/payments")
@@ -346,6 +388,17 @@ async def get_calendar_trainer_stats(
 ):
     await _require_cal_admin(calendar_id, telegram_id)
     return await db.get_trainer_stats_breakdown(calendar_id, from_date.isoformat(), to_date.isoformat())
+
+
+@router.get("/calendars/{calendar_id}/stats/groups")
+async def get_calendar_group_stats(
+    calendar_id: str,
+    from_date: date = Query(...),
+    to_date: date = Query(...),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.get_group_stats_breakdown(calendar_id, from_date.isoformat(), to_date.isoformat())
 
 
 @router.post("/calendars/{calendar_id}/trainer-salary-rates", status_code=201)
@@ -561,7 +614,7 @@ async def send_finance_excel_to_admins(
     calendar_id: str,
     from_date: date = Query(...),
     to_date: date = Query(...),
-    _admin_id: int = Depends(require_content_admin),
+    requester_id: int = Depends(require_content_admin),
 ):
     try:
         data = await db.get_finance_export_data(calendar_id, from_date.isoformat(), to_date.isoformat())
@@ -573,27 +626,21 @@ async def send_finance_excel_to_admins(
 
     from telegram_bot.bot_app import bot
 
-    admin_ids = await get_all_content_admin_ids()
-    sent_to = []
-    failed = []
-    for chat_id in admin_ids:
-        try:
-            doc = BufferedInputFile(xlsx_bytes, filename=filename)
-            await bot.send_document(
-                chat_id=chat_id,
-                document=doc,
-                caption=f"📊 Финансовый отчёт ({calendar_id}) за {from_date} — {to_date}",
-            )
-            sent_to.append(chat_id)
-        except Exception as exc:
-            failed.append({"telegram_id": chat_id, "error": str(exc)})
-            await notify_admin(
-                "send_finance_excel_to_admin",
-                traceback.format_exc(),
-                {"chat_id": chat_id, "calendar_id": calendar_id},
-            )
-
-    return {"filename": filename, "sent_to": sent_to, "failed": failed}
+    try:
+        doc = BufferedInputFile(xlsx_bytes, filename=filename)
+        await bot.send_document(
+            chat_id=requester_id,
+            document=doc,
+            caption=f"📊 Финансовый отчёт ({calendar_id}) за {from_date} — {to_date}",
+        )
+        return {"filename": filename, "sent_to": [requester_id], "failed": []}
+    except Exception as exc:
+        await notify_admin(
+            "send_finance_excel_to_admin",
+            traceback.format_exc(),
+            {"chat_id": requester_id, "calendar_id": calendar_id},
+        )
+        return {"filename": filename, "sent_to": [], "failed": [{"telegram_id": requester_id, "error": str(exc)}]}
 
 
 # ─── 4. Trainers, Members, Poll Rules, Attendance, Cancellation Reasons ──────

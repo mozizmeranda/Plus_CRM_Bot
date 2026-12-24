@@ -141,8 +141,20 @@ def build_finance_workbook(calendar_id: str, data: dict) -> bytes:
         for r in data["refunds"]
     ]
 
+    sub_rows = [
+        [
+            "№", "Корт", "Группа", "Клиент", "Начало абонемента", "Окончание абонемента",
+            "Дата оплаты", "Абонемент оплачен", "Сумма оплаты", "Долг",
+            "Способ оплаты", "Телефон", "Комментарий",
+        ]
+    ] + data.get("subscriptions", [])
+    total_sub_paid = sum(r[8] for r in data.get("subscriptions", []) if isinstance(r[8], (int, float)))
+    total_sub_debt = sum(r[9] for r in data.get("subscriptions", []) if isinstance(r[9], (int, float)))
+    sub_rows.append(["", "", "", "ИТОГО", "", "", "", "", total_sub_paid, total_sub_debt, "", "", ""])
+
     return build_xlsx_bytes([
         ("Сводка", summary_rows),
+        ("Абонементы", sub_rows),
         ("Брони по дням", daily_rows),
         ("Оплаты учеников", stu_rows),
         ("Аренда тренеров", rent_rows),
