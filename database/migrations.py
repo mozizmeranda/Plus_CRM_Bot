@@ -182,10 +182,30 @@ async def _down_0003_market_tables(conn: aiosqlite.Connection) -> None:
     await conn.execute("DROP TABLE IF EXISTS market_categories")
 
 
+async def _up_0004_market_trusted_seller(conn: aiosqlite.Connection) -> None:
+    try:
+        await conn.execute(
+            "ALTER TABLE market_items ADD COLUMN is_trusted_seller INTEGER NOT NULL DEFAULT 0"
+        )
+    except Exception:
+        pass
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_market_items_trusted ON market_items (is_trusted_seller)"
+    )
+
+
+async def _down_0004_market_trusted_seller(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP INDEX IF EXISTS ix_market_items_trusted")
+    try:
+        await conn.execute("ALTER TABLE market_items DROP COLUMN is_trusted_seller")
+    except Exception:
+        pass
+
+
 MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], Callable[[aiosqlite.Connection], Awaitable[None]]]] = [
-    ("0001_drop_achievements", _up_0001_drop_achievements, _down_0001_drop_achievements),
     ("0002_feed_tables", _up_0002_feed_tables, _down_0002_feed_tables),
     ("0003_market_tables", _up_0003_market_tables, _down_0003_market_tables),
+    ("0004_market_trusted_seller", _up_0004_market_trusted_seller, _down_0004_market_trusted_seller),
 ]
 
 

@@ -177,6 +177,7 @@ class MarketItemCreate(BaseModel):
                 "seller_name": "Азиз",
                 "seller_phone": "+998901234567",
                 "seller_telegram": "@aziz_tennis",
+                "is_trusted_seller": True,
                 "status": "active",
             }
         }
@@ -196,6 +197,7 @@ class MarketItemCreate(BaseModel):
     seller_name: str = Field(..., min_length=1, max_length=120, description="Имя продавца")
     seller_phone: Optional[str] = Field(default=None, max_length=50, description="Телефон продавца")
     seller_telegram: Optional[str] = Field(default=None, max_length=100, description="Telegram продавца")
+    is_trusted_seller: bool = Field(default=False, description="Доверенный продавец / проверенный источник")
     status: MarketItemStatus = Field(default=MarketItemStatus.draft, description="Статус: draft | active | reserved | sold | archived")
 
     @model_validator(mode="after")
@@ -232,6 +234,7 @@ class MarketItemUpdate(BaseModel):
     seller_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     seller_phone: Optional[str] = Field(default=None, max_length=50)
     seller_telegram: Optional[str] = Field(default=None, max_length=100)
+    is_trusted_seller: Optional[bool] = None
     status: Optional[MarketItemStatus] = None
 
 
@@ -252,6 +255,7 @@ class MarketItemResponse(BaseModel):
     seller_name: str
     seller_phone: Optional[str]
     seller_telegram: Optional[str]
+    is_trusted_seller: bool
     status: MarketItemStatus
     created_at: str
     updated_at: str

@@ -308,15 +308,16 @@ class FeedMarketDbMixin:
             "seller_name": r[11],
             "seller_phone": r[12],
             "seller_telegram": r[13],
-            "status": r[14],
-            "created_at": r[15],
-            "updated_at": r[16],
+            "is_trusted_seller": bool(r[14]),
+            "status": r[15],
+            "created_at": r[16],
+            "updated_at": r[17],
             "category": {
-                "id": r[17],
-                "name": r[18],
-                "slug": r[19],
-                "sort_order": r[20],
-                "is_active": bool(r[21]),
+                "id": r[18],
+                "name": r[19],
+                "slug": r[20],
+                "sort_order": r[21],
+                "is_active": bool(r[22]),
             },
             "images": images,
         }
@@ -324,7 +325,7 @@ class FeedMarketDbMixin:
     _MARKET_ITEM_SELECT = """
         SELECT i.id, i.title, i.description, i.category_id, i.price, i.currency,
                i.is_negotiable, i.condition, i.brand, i.size, i.city,
-               i.seller_name, i.seller_phone, i.seller_telegram, i.status,
+               i.seller_name, i.seller_phone, i.seller_telegram, i.is_trusted_seller, i.status,
                i.created_at, i.updated_at,
                c.id, c.name, c.slug, c.sort_order, c.is_active
         FROM market_items i
@@ -342,6 +343,7 @@ class FeedMarketDbMixin:
         currency: Optional[str] = None,
         brand: Optional[str] = None,
         city: Optional[str] = None,
+        is_trusted_seller: Optional[bool] = None,
         q: Optional[str] = None,
         sort: str = "newest",
         page: int = 1,
@@ -363,6 +365,9 @@ class FeedMarketDbMixin:
         if condition:
             where_parts.append("i.condition = ?")
             params.append(condition)
+        if is_trusted_seller is not None:
+            where_parts.append("i.is_trusted_seller = ?")
+            params.append(1 if is_trusted_seller else 0)
 
         # Цена и сортировка по цене работают в пределах одной валюты (по умолчанию UZS)
         needs_currency = (
@@ -450,9 +455,9 @@ class FeedMarketDbMixin:
             await self.connection.execute(
                 """INSERT INTO market_items
                    (title, description, category_id, price, currency, is_negotiable, condition,
-                    brand, size, city, seller_name, seller_phone, seller_telegram, status,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    brand, size, city, seller_name, seller_phone, seller_telegram, is_trusted_seller,
+                    status, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     data["title"],
                     data["description"],
@@ -467,6 +472,7 @@ class FeedMarketDbMixin:
                     data["seller_name"],
                     data.get("seller_phone"),
                     data.get("seller_telegram"),
+                    1 if data.get("is_trusted_seller") else 0,
                     data["status"],
                     now,
                     now,
@@ -502,6 +508,9 @@ class FeedMarketDbMixin:
         if "is_negotiable" in data and data["is_negotiable"] is not None:
             updates.append("is_negotiable=?")
             params.append(1 if data["is_negotiable"] else 0)
+        if "is_trusted_seller" in data and data["is_trusted_seller"] is not None:
+            updates.append("is_trusted_seller=?")
+            params.append(1 if data["is_trusted_seller"] else 0)
 
         async with self._tx_lock:
             params.append(item_id)
