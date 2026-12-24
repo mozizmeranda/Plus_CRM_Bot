@@ -1,0 +1,972 @@
+# database/finance_db.py
+from datetime import date, datetime, timedelta
+from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+from config.config import end_h, start_h
+
+tashkent_tz = ZoneInfo("Asia/Tashkent")
+
+
+def _now_str() -> str:
+    return datetime.now(tashkent_tz).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pct_change(current: float, previous: float) -> Optional[float]:
+    if previous == 0:
+        return None if current == 0 else 100.0
+    return round(((current - previous) / previous) * 100.0, 2)
+
+
+class FinanceDbMixin:
+    """Расширенные финансовые методы: отмена (void), заметки, типы оплаты, зарплаты, расходы, возвраты, аналитика."""
+
+    # ── Student Payments (extended + void + history) ─────────────────────────
+
+    async def get_student_payment_by_id(self, payment_id: int) -> Optional[dict]:
+        row = await self.execute(
+            """SELECT id, student_id, trainer_id, calendar_id, amount, paid_at, next_payment_date,
+                      comment, student_comment, admin_comment, payment_method, status,
+                      voided_by, voided_at, void_reason, prev_next_payment_date, prev_status, created_at
+               FROM crm_student_payments WHERE id=?""",
+            (payment_id,),
+            fetchone=True,
+        )
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "student_id": row[1],
+            "trainer_id": row[2],
+            "calendar_id": row[3],
+            "amount": row[4],
+            "paid_at": row[5],
+            "next_payment_date": row[6],
+            "comment": row[7],
+            "student_comment": row[8],
+            "admin_comment": row[9],
+            "payment_method": row[10],
+            "status": row[11] or "active",
+            "voided_by": row[12],
+            "voided_at": row[13],
+            "void_reason": row[14],
+            "prev_next_payment_date": row[15],
+            "prev_status": row[16],
+            "created_at": row[17],
+        }
+
+    async def get_student_payments_history(self, student_id: int) -> List[dict]:
+        rows = await self.execute(
+            """SELECT id, student_id, trainer_id, calendar_id, amount, paid_at, next_payment_date,
+                      comment, student_comment, admin_comment, payment_method, status,
+                      voided_by, voided_at, void_reason, created_at
+               FROM crm_student_payments
+               WHERE student_id=?
+               ORDER BY paid_at DESC, id DESC""",
+            (student_id,),
+            fetchall=True,
+        ) or []
+        return [
+            {
+                "id": r[0],
+                "student_id": r[1],
+                "trainer_id": r[2],
+                "calendar_id": r[3],
+                "amount": r[4],
+                "paid_at": r[5],
+                "next_payment_date": r[6],
+                "comment": r[7],
+                "student_comment": r[8],
+                "admin_comment": r[9],
+                "payment_method": r[10],
+                "status": r[11] or "active",
+                "voided_by": r[12],
+                "voided_at": r[13],
+                "void_reason": r[14],
+                "created_at": r[15],
+            }
+            for r in rows
+        ]
+
+    async def record_student_payment_v2(
+        self,
+        student_id: int,
+        payment_made: bool,
+        next_payment_date: Optional[str] = None,
+        update_next_payment_date: bool = False,
+        amount: Optional[float] = None,
+        status_val: Optional[str] = None,
+        comment: Optional[str] = None,
+        student_comment: Optional[str] = None,
+        admin_comment: Optional[str] = None,
+        payment_method: Optional[str] = None,
+        paid_at: Optional[str] = None,
+    ) -> dict:
+        stu = await self.get_crm_student(student_id)
+        if not stu:
+            return {"student": None, "payment": None}
+
+        today_str = datetime.now(tashkent_tz).date().isoformat()
+        eff_paid_at = paid_at or today_str
+        eff_amount = amount if amount is not None else (stu.get("payment_amount") or 0.0)
+        eff_stu_comment = student_comment if student_comment is not None else comment
+
+        updates = []
+        params = []
+        if payment_made:
+            updates.append("status=?")
+            params.append("active")
+        elif status_val is not None:
+            updates.append("status=?")
+            params.append(status_val)
+
+        if update_next_payment_date:
+            updates.append("next_payment_date=?")
+            params.append(next_payment_date)
+
+        if amount is not None:
+            updates.append("payment_amount=?")
+            params.append(amount)
+
+        payment_id = None
+        async with self._tx_lock:
+            if payment_made:
+                await self.connection.execute(
+                    """INSERT INTO crm_student_payments
+                       (student_id, trainer_id, calendar_id, amount, paid_at, next_payment_date,
+                        comment, student_comment, admin_comment, payment_method, status,
+                        prev_next_payment_date, prev_status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)""",
+                    (
+                        student_id,
+                        stu.get("trainer_id"),
+                        stu.get("calendar_id"),
+                        eff_amount,
+                        eff_paid_at,
+                        next_payment_date if update_next_payment_date else stu.get("next_payment_date"),
+                        comment,
+                        eff_stu_comment,
+                        admin_comment,
+                        payment_method,
+                        stu.get("next_payment_date"),
+                        stu.get("status"),
+                    ),
+                )
+                row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
+                payment_id = row[0]
+            if updates:
+                params.append(student_id)
+                await self.connection.execute(
+                    f"UPDATE crm_students SET {', '.join(updates)} WHERE id=?",
+                    tuple(params),
+                )
+            await self.connection.commit()
+
+        updated_stu = await self.get_crm_student(student_id)
+        payment = await self.get_student_payment_by_id(payment_id) if payment_id else None
+        return {"student": updated_stu, "payment": payment}
+
+    async def void_student_payment(self, payment_id: int, voided_by: int, reason: str) -> dict:
+        payment = await self.get_student_payment_by_id(payment_id)
+        if not payment:
+            return {"status": "not_found"}
+        if payment["status"] == "voided":
+            return {"status": "already_voided"}
+
+        # Проверяем, является ли этот платёж последним активным у ученика
+        newer = await self.execute(
+            """SELECT 1 FROM crm_student_payments
+               WHERE student_id=? AND status='active' AND id > ?
+               LIMIT 1""",
+            (payment["student_id"], payment_id),
+            fetchone=True,
+        )
+        is_latest = newer is None
+        now = _now_str()
+
+        async with self._tx_lock:
+            await self.connection.execute(
+                """UPDATE crm_student_payments
+                   SET status='voided', voided_by=?, voided_at=?, void_reason=?
+                   WHERE id=?""",
+                (voided_by, now, reason, payment_id),
+            )
+            if is_latest:
+                await self.connection.execute(
+                    "UPDATE crm_students SET next_payment_date=?, status=? WHERE id=?",
+                    (payment["prev_next_payment_date"], payment["prev_status"], payment["student_id"]),
+                )
+            await self.connection.commit()
+
+        return {
+            "status": "voided",
+            "reverted_student": is_latest,
+            "payment": await self.get_student_payment_by_id(payment_id),
+        }
+
+    async def void_trainer_rent_payment(
+        self, calendar_id: str, payment_id: int, voided_by: int, reason: str
+    ) -> dict:
+        row = await self.execute(
+            "SELECT id, status FROM crm_trainer_rent_payments WHERE id=? AND calendar_id=?",
+            (payment_id, calendar_id),
+            fetchone=True,
+        )
+        if not row:
+            return {"status": "not_found"}
+        if row[1] == "voided":
+            return {"status": "already_voided"}
+
+        now = _now_str()
+        async with self._tx_lock:
+            await self.connection.execute(
+                """UPDATE crm_trainer_rent_payments
+                   SET status='voided', voided_by=?, voided_at=?, void_reason=?
+                   WHERE id=?""",
+                (voided_by, now, reason, payment_id),
+            )
+            await self.connection.commit()
+
+        r = await self.execute(
+            """SELECT id, calendar_id, trainer_id, amount, paid_at, next_payment_date,
+                      comment, payment_method, status, voided_by, voided_at, void_reason, created_by, created_at
+               FROM crm_trainer_rent_payments WHERE id=?""",
+            (payment_id,),
+            fetchone=True,
+        )
+        return {
+            "status": "voided",
+            "payment": {
+                "id": r[0], "calendar_id": r[1], "trainer_id": r[2], "amount": r[3],
+                "paid_at": r[4], "next_payment_date": r[5], "comment": r[6],
+                "payment_method": r[7], "status": r[8], "voided_by": r[9],
+                "voided_at": r[10], "void_reason": r[11], "created_by": r[12], "created_at": r[13],
+            },
+        }
+
+    # ── Salary Rates & Payouts ───────────────────────────────────────────────
+
+    async def create_salary_rate(
+        self,
+        calendar_id: str,
+        trainer_id: int,
+        rate_type: str,
+        rate_value: float,
+        effective_from: str,
+        comment: Optional[str],
+        created_by: int,
+    ) -> dict:
+        async with self._tx_lock:
+            await self.connection.execute(
+                """INSERT INTO crm_trainer_salary_rates
+                   (calendar_id, trainer_id, rate_type, rate_value, effective_from, comment, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (calendar_id, trainer_id, rate_type, rate_value, effective_from, comment, created_by),
+            )
+            await self.connection.commit()
+            row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
+            rate_id = row[0]
+        r = await self.execute(
+            """SELECT id, calendar_id, trainer_id, rate_type, rate_value, effective_from, comment, created_by, created_at
+               FROM crm_trainer_salary_rates WHERE id=?""",
+            (rate_id,),
+            fetchone=True,
+        )
+        return {
+            "id": r[0], "calendar_id": r[1], "trainer_id": r[2], "rate_type": r[3],
+            "rate_value": r[4], "effective_from": r[5], "comment": r[6],
+            "created_by": r[7], "created_at": r[8],
+        }
+
+    async def list_salary_rates(self, calendar_id: str, trainer_id: Optional[int] = None) -> List[dict]:
+        sql = """SELECT sr.id, sr.calendar_id, sr.trainer_id, cu.full_name, sr.rate_type,
+                        sr.rate_value, sr.effective_from, sr.comment, sr.created_by, sr.created_at
+                 FROM crm_trainer_salary_rates sr
+                 LEFT JOIN calendar_users cu ON cu.telegram_id = sr.trainer_id
+                 WHERE sr.calendar_id=?"""
+        params: list = [calendar_id]
+        if trainer_id is not None:
+            sql += " AND sr.trainer_id=?"
+            params.append(trainer_id)
+        sql += " ORDER BY sr.effective_from DESC, sr.id DESC"
+        rows = await self.execute(sql, tuple(params), fetchall=True) or []
+        return [
+            {
+                "id": r[0], "calendar_id": r[1], "trainer_id": r[2], "trainer_name": r[3],
+                "rate_type": r[4], "rate_value": r[5], "effective_from": r[6],
+                "comment": r[7], "created_by": r[8], "created_at": r[9],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _pick_rate_for_date(rates_desc: List[dict], on_date: str) -> Optional[dict]:
+        """rates_desc отсортированы по effective_from DESC, id DESC."""
+        for r in rates_desc:
+            if r["effective_from"] <= on_date:
+                return r
+        return None
+
+    async def create_salary_payout(
+        self,
+        calendar_id: str,
+        trainer_id: int,
+        amount: float,
+        paid_at: str,
+        period_from: Optional[str],
+        period_to: Optional[str],
+        payment_method: Optional[str],
+        comment: Optional[str],
+        created_by: int,
+    ) -> dict:
+        async with self._tx_lock:
+            await self.connection.execute(
+                """INSERT INTO crm_trainer_salary_payouts
+                   (calendar_id, trainer_id, amount, paid_at, period_from, period_to,
+                    payment_method, comment, status, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+                (calendar_id, trainer_id, amount, paid_at, period_from, period_to, payment_method, comment, created_by),
+            )
+            await self.connection.commit()
+            row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
+            pid = row[0]
+        return await self._get_salary_payout(pid)
+
+    async def _get_salary_payout(self, payout_id: int) -> Optional[dict]:
+        r = await self.execute(
+            """SELECT sp.id, sp.calendar_id, sp.trainer_id, cu.full_name, sp.amount, sp.paid_at,
+                      sp.period_from, sp.period_to, sp.payment_method, sp.comment, sp.status,
+                      sp.voided_by, sp.voided_at, sp.void_reason, sp.created_by, sp.created_at
+               FROM crm_trainer_salary_payouts sp
+               LEFT JOIN calendar_users cu ON cu.telegram_id = sp.trainer_id
+               WHERE sp.id=?""",
+            (payout_id,),
+            fetchone=True,
+        )
+        if not r:
+            return None
+        return {
+            "id": r[0], "calendar_id": r[1], "trainer_id": r[2], "trainer_name": r[3],
+            "amount": r[4], "paid_at": r[5], "period_from": r[6], "period_to": r[7],
+            "payment_method": r[8], "comment": r[9], "status": r[10],
+            "voided_by": r[11], "voided_at": r[12], "void_reason": r[13],
+            "created_by": r[14], "created_at": r[15],
+        }
+
+    async def list_salary_payouts(
+        self,
+        calendar_id: str,
+        trainer_id: Optional[int] = None,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> List[dict]:
+        sql = """SELECT sp.id, sp.calendar_id, sp.trainer_id, cu.full_name, sp.amount, sp.paid_at,
+                        sp.period_from, sp.period_to, sp.payment_method, sp.comment, sp.status,
+                        sp.voided_by, sp.voided_at, sp.void_reason, sp.created_by, sp.created_at
+                 FROM crm_trainer_salary_payouts sp
+                 LEFT JOIN calendar_users cu ON cu.telegram_id = sp.trainer_id
+                 WHERE sp.calendar_id=?"""
+        params: list = [calendar_id]
+        if trainer_id is not None:
+            sql += " AND sp.trainer_id=?"
+            params.append(trainer_id)
+        if from_date:
+            sql += " AND sp.paid_at >= ?"
+            params.append(from_date)
+        if to_date:
+            sql += " AND sp.paid_at <= ?"
+            params.append(to_date)
+        sql += " ORDER BY sp.paid_at DESC, sp.id DESC"
+        rows = await self.execute(sql, tuple(params), fetchall=True) or []
+        return [
+            {
+                "id": r[0], "calendar_id": r[1], "trainer_id": r[2], "trainer_name": r[3],
+                "amount": r[4], "paid_at": r[5], "period_from": r[6], "period_to": r[7],
+                "payment_method": r[8], "comment": r[9], "status": r[10],
+                "voided_by": r[11], "voided_at": r[12], "void_reason": r[13],
+                "created_by": r[14], "created_at": r[15],
+            }
+            for r in rows
+        ]
+
+    async def void_salary_payout(self, calendar_id: str, payout_id: int, voided_by: int, reason: str) -> dict:
+        existing = await self._get_salary_payout(payout_id)
+        if not existing or existing["calendar_id"] != calendar_id:
+            return {"status": "not_found"}
+        if existing["status"] == "voided":
+            return {"status": "already_voided"}
+        async with self._tx_lock:
+            await self.connection.execute(
+                """UPDATE crm_trainer_salary_payouts
+                   SET status='voided', voided_by=?, voided_at=?, void_reason=?
+                   WHERE id=?""",
+                (voided_by, _now_str(), reason, payout_id),
+            )
+            await self.connection.commit()
+        return {"status": "voided", "payout": await self._get_salary_payout(payout_id)}
+
+    async def get_trainer_stats_breakdown(self, calendar_id: str, from_date: str, to_date: str) -> List[dict]:
+        members = await self.get_calendar_members_detailed(calendar_id)
+        all_rates = await self.list_salary_rates(calendar_id)
+        rates_by_tr: Dict[int, List[dict]] = {}
+        for r in all_rates:
+            rates_by_tr.setdefault(r["trainer_id"], []).append(r)
+
+        result = []
+        for m in members:
+            tid = m["telegram_id"]
+            emp_type = m["employment_type"]
+            if emp_type == "rent" or m["is_independent"]:
+                rent_row = await self.execute(
+                    """SELECT COALESCE(SUM(amount), 0), COUNT(*)
+                       FROM crm_trainer_rent_payments
+                       WHERE calendar_id=? AND trainer_id=? AND COALESCE(status, 'active')='active'
+                         AND paid_at BETWEEN ? AND ?""",
+                    (calendar_id, tid, from_date, to_date),
+                    fetchone=True,
+                )
+                result.append({
+                    "trainer_id": tid,
+                    "full_name": m["full_name"],
+                    "role": m["role"],
+                    "employment_type": emp_type,
+                    "is_independent": m["is_independent"],
+                    "rent_paid": rent_row[0] if rent_row else 0,
+                    "rent_payments_count": rent_row[1] if rent_row else 0,
+                })
+                continue
+
+            # Штатный тренер (club)
+            pay_rows = await self.execute(
+                """SELECT amount, paid_at FROM crm_student_payments
+                   WHERE calendar_id=? AND trainer_id=? AND COALESCE(status, 'active')='active'
+                     AND paid_at BETWEEN ? AND ?""",
+                (calendar_id, tid, from_date, to_date),
+                fetchall=True,
+            ) or []
+            club_earned = sum(r[0] or 0 for r in pay_rows)
+
+            att_rows = await self.execute(
+                """SELECT DISTINCT a.event_date, COALESCE(a.single_event_id, 0), COALESCE(a.recurring_event_id, 0)
+                   FROM crm_attendance a
+                   LEFT JOIN single_events se ON se.id = a.single_event_id
+                   LEFT JOIN recurring_events re ON re.id = a.recurring_event_id
+                   WHERE a.status='attended'
+                     AND a.event_date BETWEEN ? AND ?
+                     AND (
+                       (se.id IS NOT NULL AND se.calendar_id=? AND COALESCE(se.trainer_id, se.created_by)=?)
+                       OR
+                       (re.id IS NOT NULL AND re.calendar_id=? AND COALESCE(re.trainer_id, re.created_by)=?)
+                     )""",
+                (from_date, to_date, calendar_id, tid, calendar_id, tid),
+                fetchall=True,
+            ) or []
+
+            tr_rates = rates_by_tr.get(tid, [])
+            estimated_salary = 0.0
+            eff_rate = self._pick_rate_for_date(tr_rates, to_date)
+
+            if tr_rates:
+                # Если в периоде была ставка percent — считаем по ставке на дату оплаты
+                # Если per_session — по ставке на дату занятия
+                # Если fixed — берём ставку на to_date
+                for p_amt, p_date in pay_rows:
+                    r_on_date = self._pick_rate_for_date(tr_rates, p_date)
+                    if r_on_date and r_on_date["rate_type"] == "percent":
+                        estimated_salary += (p_amt or 0) * (r_on_date["rate_value"] / 100.0)
+                for ev_date, _, _ in att_rows:
+                    r_on_date = self._pick_rate_for_date(tr_rates, ev_date)
+                    if r_on_date and r_on_date["rate_type"] == "per_session":
+                        estimated_salary += r_on_date["rate_value"]
+                if eff_rate and eff_rate["rate_type"] == "fixed":
+                    estimated_salary += eff_rate["rate_value"]
+
+            payout_row = await self.execute(
+                """SELECT COALESCE(SUM(amount), 0) FROM crm_trainer_salary_payouts
+                   WHERE calendar_id=? AND trainer_id=? AND status='active'
+                     AND paid_at BETWEEN ? AND ?""",
+                (calendar_id, tid, from_date, to_date),
+                fetchone=True,
+            )
+            salary_paid = payout_row[0] if payout_row else 0
+
+            result.append({
+                "trainer_id": tid,
+                "full_name": m["full_name"],
+                "role": m["role"],
+                "employment_type": emp_type,
+                "is_independent": False,
+                "club_students_earned": club_earned,
+                "payments_count": len(pay_rows),
+                "attended_sessions": len(att_rows),
+                "current_rate": eff_rate,
+                "estimated_salary": round(estimated_salary, 2),
+                "salary_paid": salary_paid,
+            })
+
+        return result
+
+    # ── Club Expenses & Refunds ──────────────────────────────────────────────
+
+    async def create_club_expense(
+        self,
+        calendar_id: str,
+        category: str,
+        amount: float,
+        expense_date: str,
+        payment_method: Optional[str],
+        comment: Optional[str],
+        created_by: int,
+    ) -> dict:
+        async with self._tx_lock:
+            await self.connection.execute(
+                """INSERT INTO crm_club_expenses
+                   (calendar_id, category, amount, expense_date, payment_method, comment, status, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, 'active', ?)""",
+                (calendar_id, category, amount, expense_date, payment_method, comment, created_by),
+            )
+            await self.connection.commit()
+            row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
+            eid = row[0]
+        return await self._get_club_expense(eid)
+
+    async def _get_club_expense(self, expense_id: int) -> Optional[dict]:
+        r = await self.execute(
+            """SELECT id, calendar_id, category, amount, expense_date, payment_method, comment,
+                      status, voided_by, voided_at, void_reason, created_by, created_at
+               FROM crm_club_expenses WHERE id=?""",
+            (expense_id,),
+            fetchone=True,
+        )
+        if not r:
+            return None
+        return {
+            "id": r[0], "calendar_id": r[1], "category": r[2], "amount": r[3],
+            "expense_date": r[4], "payment_method": r[5], "comment": r[6],
+            "status": r[7], "voided_by": r[8], "voided_at": r[9],
+            "void_reason": r[10], "created_by": r[11], "created_at": r[12],
+        }
+
+    async def list_club_expenses(
+        self,
+        calendar_id: str,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        category: Optional[str] = None,
+    ) -> List[dict]:
+        sql = """SELECT id, calendar_id, category, amount, expense_date, payment_method, comment,
+                        status, voided_by, voided_at, void_reason, created_by, created_at
+                 FROM crm_club_expenses WHERE calendar_id=?"""
+        params: list = [calendar_id]
+        if from_date:
+            sql += " AND expense_date >= ?"
+            params.append(from_date)
+        if to_date:
+            sql += " AND expense_date <= ?"
+            params.append(to_date)
+        if category:
+            sql += " AND category = ?"
+            params.append(category)
+        sql += " ORDER BY expense_date DESC, id DESC"
+        rows = await self.execute(sql, tuple(params), fetchall=True) or []
+        return [
+            {
+                "id": r[0], "calendar_id": r[1], "category": r[2], "amount": r[3],
+                "expense_date": r[4], "payment_method": r[5], "comment": r[6],
+                "status": r[7], "voided_by": r[8], "voided_at": r[9],
+                "void_reason": r[10], "created_by": r[11], "created_at": r[12],
+            }
+            for r in rows
+        ]
+
+    async def void_club_expense(self, calendar_id: str, expense_id: int, voided_by: int, reason: str) -> dict:
+        existing = await self._get_club_expense(expense_id)
+        if not existing or existing["calendar_id"] != calendar_id:
+            return {"status": "not_found"}
+        if existing["status"] == "voided":
+            return {"status": "already_voided"}
+        async with self._tx_lock:
+            await self.connection.execute(
+                """UPDATE crm_club_expenses
+                   SET status='voided', voided_by=?, voided_at=?, void_reason=?
+                   WHERE id=?""",
+                (voided_by, _now_str(), reason, expense_id),
+            )
+            await self.connection.commit()
+        return {"status": "voided", "expense": await self._get_club_expense(expense_id)}
+
+    async def create_refund(
+        self,
+        calendar_id: str,
+        amount: float,
+        refund_date: str,
+        reason: str,
+        student_id: Optional[int],
+        student_payment_id: Optional[int],
+        booking_id: Optional[str],
+        payment_method: Optional[str],
+        admin_comment: Optional[str],
+        created_by: int,
+    ) -> dict:
+        async with self._tx_lock:
+            await self.connection.execute(
+                """INSERT INTO crm_refunds
+                   (calendar_id, student_id, student_payment_id, booking_id, amount, refund_date,
+                    payment_method, reason, admin_comment, status, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+                (
+                    calendar_id, student_id, student_payment_id, booking_id,
+                    amount, refund_date, payment_method, reason, admin_comment, created_by,
+                ),
+            )
+            await self.connection.commit()
+            row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
+            rid = row[0]
+        return await self._get_refund(rid)
+
+    async def _get_refund(self, refund_id: int) -> Optional[dict]:
+        r = await self.execute(
+            """SELECT id, calendar_id, student_id, student_payment_id, booking_id, amount,
+                      refund_date, payment_method, reason, admin_comment, status,
+                      voided_by, voided_at, void_reason, created_by, created_at
+               FROM crm_refunds WHERE id=?""",
+            (refund_id,),
+            fetchone=True,
+        )
+        if not r:
+            return None
+        return {
+            "id": r[0], "calendar_id": r[1], "student_id": r[2],
+            "student_payment_id": r[3], "booking_id": r[4], "amount": r[5],
+            "refund_date": r[6], "payment_method": r[7], "reason": r[8],
+            "admin_comment": r[9], "status": r[10], "voided_by": r[11],
+            "voided_at": r[12], "void_reason": r[13], "created_by": r[14], "created_at": r[15],
+        }
+
+    async def list_refunds(
+        self,
+        calendar_id: str,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> List[dict]:
+        sql = """SELECT id, calendar_id, student_id, student_payment_id, booking_id, amount,
+                        refund_date, payment_method, reason, admin_comment, status,
+                        voided_by, voided_at, void_reason, created_by, created_at
+                 FROM crm_refunds WHERE calendar_id=?"""
+        params: list = [calendar_id]
+        if from_date:
+            sql += " AND refund_date >= ?"
+            params.append(from_date)
+        if to_date:
+            sql += " AND refund_date <= ?"
+            params.append(to_date)
+        sql += " ORDER BY refund_date DESC, id DESC"
+        rows = await self.execute(sql, tuple(params), fetchall=True) or []
+        return [
+            {
+                "id": r[0], "calendar_id": r[1], "student_id": r[2],
+                "student_payment_id": r[3], "booking_id": r[4], "amount": r[5],
+                "refund_date": r[6], "payment_method": r[7], "reason": r[8],
+                "admin_comment": r[9], "status": r[10], "voided_by": r[11],
+                "voided_at": r[12], "void_reason": r[13], "created_by": r[14], "created_at": r[15],
+            }
+            for r in rows
+        ]
+
+    async def void_refund(self, calendar_id: str, refund_id: int, voided_by: int, reason: str) -> dict:
+        existing = await self._get_refund(refund_id)
+        if not existing or existing["calendar_id"] != calendar_id:
+            return {"status": "not_found"}
+        if existing["status"] == "voided":
+            return {"status": "already_voided"}
+        async with self._tx_lock:
+            await self.connection.execute(
+                """UPDATE crm_refunds
+                   SET status='voided', voided_by=?, voided_at=?, void_reason=?
+                   WHERE id=?""",
+                (voided_by, _now_str(), reason, refund_id),
+            )
+            await self.connection.commit()
+        return {"status": "voided", "refund": await self._get_refund(refund_id)}
+
+    # ── Extended Stats & Daily Details ───────────────────────────────────────
+
+    async def _compute_period_summary(self, calendar_id: str, from_date: str, to_date: str) -> dict:
+        b_row = await self.execute(
+            """SELECT COUNT(*), COALESCE(SUM(price), 0)
+               FROM bookings WHERE location=? AND booking_date BETWEEN ? AND ?""",
+            (calendar_id, from_date, to_date),
+            fetchone=True,
+        )
+        total_bookings = b_row[0] if b_row else 0
+        bookings_earned = b_row[1] if b_row else 0
+
+        rent_row = await self.execute(
+            """SELECT COALESCE(SUM(amount), 0) FROM crm_trainer_rent_payments
+               WHERE calendar_id=? AND COALESCE(status, 'active')='active'
+                 AND paid_at BETWEEN ? AND ?""",
+            (calendar_id, from_date, to_date),
+            fetchone=True,
+        )
+        trainer_rent_earned = rent_row[0] if rent_row else 0
+
+        club_stu_row = await self.execute(
+            """SELECT COALESCE(SUM(p.amount), 0), COUNT(*)
+               FROM crm_student_payments p
+               LEFT JOIN calendar_members cm
+                 ON cm.calendar_id = p.calendar_id AND cm.telegram_id = p.trainer_id
+               LEFT JOIN calendar_users cu
+                 ON cu.telegram_id = p.trainer_id
+               WHERE p.calendar_id = ?
+                 AND COALESCE(p.status, 'active') = 'active'
+                 AND p.paid_at BETWEEN ? AND ?
+                 AND COALESCE(cm.employment_type, 'club') != 'rent'
+                 AND COALESCE(cu.is_independent, 0) = 0""",
+            (calendar_id, from_date, to_date),
+            fetchone=True,
+        )
+        club_students_earned = club_stu_row[0] if club_stu_row else 0
+        club_payments_count = club_stu_row[1] if club_stu_row else 0
+
+        ref_row = await self.execute(
+            """SELECT COALESCE(SUM(amount), 0) FROM crm_refunds
+               WHERE calendar_id=? AND status='active' AND refund_date BETWEEN ? AND ?""",
+            (calendar_id, from_date, to_date),
+            fetchone=True,
+        )
+        refunds_total = ref_row[0] if ref_row else 0
+
+        exp_row = await self.execute(
+            """SELECT COALESCE(SUM(amount), 0) FROM crm_club_expenses
+               WHERE calendar_id=? AND status='active' AND expense_date BETWEEN ? AND ?""",
+            (calendar_id, from_date, to_date),
+            fetchone=True,
+        )
+        expenses_total = exp_row[0] if exp_row else 0
+
+        sal_row = await self.execute(
+            """SELECT COALESCE(SUM(amount), 0) FROM crm_trainer_salary_payouts
+               WHERE calendar_id=? AND status='active' AND paid_at BETWEEN ? AND ?""",
+            (calendar_id, from_date, to_date),
+            fetchone=True,
+        )
+        salaries_total = sal_row[0] if sal_row else 0
+
+        gross_earned = bookings_earned + trainer_rent_earned + club_students_earned
+        net_profit = (gross_earned - refunds_total) - expenses_total - salaries_total
+
+        return {
+            "total_bookings": total_bookings,
+            "bookings_earned": bookings_earned,
+            "trainer_rent_earned": trainer_rent_earned,
+            "club_students_earned": club_students_earned,
+            "club_payments_count": club_payments_count,
+            "total_earned": gross_earned,
+            "refunds_total": refunds_total,
+            "expenses_total": expenses_total,
+            "salaries_total": salaries_total,
+            "net_profit": net_profit,
+        }
+
+    async def get_extended_monthly_stats(self, calendar_id: str, from_date: str, to_date: str) -> dict:
+        cur = await self._compute_period_summary(calendar_id, from_date, to_date)
+
+        rows = await self.execute(
+            """SELECT booking_date, COUNT(*) as bookings_count, COALESCE(SUM(price), 0) as total_earned
+               FROM bookings
+               WHERE location = ? AND booking_date BETWEEN ? AND ?
+               GROUP BY booking_date
+               ORDER BY booking_date""",
+            (calendar_id, from_date, to_date),
+            fetchall=True,
+        ) or []
+        daily = [{"date": r[0], "bookings_count": r[1], "total_earned": r[2]} for r in rows]
+
+        # Средний чек
+        avg_booking_check = round(cur["bookings_earned"] / cur["total_bookings"], 2) if cur["total_bookings"] else 0.0
+        avg_student_payment = round(cur["club_students_earned"] / cur["club_payments_count"], 2) if cur["club_payments_count"] else 0.0
+
+        # Загрузка кортов за период
+        cal_row = await self.execute(
+            "SELECT max_events_per_hour, start_hour, end_hour FROM calendars WHERE id=?",
+            (calendar_id,),
+            fetchone=True,
+        )
+        max_cap = cal_row[0] if cal_row else 1
+        s_h = cal_row[1] if cal_row and cal_row[1] is not None else start_h
+        e_h = cal_row[2] if cal_row and cal_row[2] is not None else end_h
+        if e_h == 0 and s_h > 0:
+            e_h = 24
+        hours_per_day = max(1, e_h - s_h)
+
+        d_from = date.fromisoformat(from_date)
+        d_to = date.fromisoformat(to_date)
+        days_count = max(1, (d_to - d_from).days + 1)
+        total_capacity_slots = max_cap * hours_per_day * days_count
+
+        # Считаем занятые слоты (single_events + recurring_events) по часам
+        from_dt = f"{from_date} 00:00:00"
+        to_dt = f"{to_date} 23:59:59"
+        s_events = await self.execute(
+            """SELECT start_datetime, end_datetime FROM single_events
+               WHERE calendar_id=? AND start_datetime<=? AND end_datetime>=?
+                 AND status IN ('confirmed', 'pending_payment')""",
+            (calendar_id, to_dt, from_dt),
+            fetchall=True,
+        ) or []
+        occupied_hours = 0.0
+        for st_s, en_s in s_events:
+            try:
+                st = max(datetime.fromisoformat(st_s), datetime.fromisoformat(from_dt))
+                en = min(datetime.fromisoformat(en_s), datetime.fromisoformat(f"{to_date} 23:59:59"))
+                if en > st:
+                    occupied_hours += (en - st).total_seconds() / 3600.0
+            except Exception:
+                pass
+
+        rec_rows = await self.execute(
+            "SELECT id, day_of_week, start_time, end_time, start_date FROM recurring_events WHERE calendar_id=?",
+            (calendar_id,),
+            fetchall=True,
+        ) or []
+        cancelled_rows = await self.execute(
+            """SELECT recurring_event_id, substr(start_datetime, 1, 10) FROM single_events
+               WHERE calendar_id=? AND status='cancelled' AND recurring_event_id IS NOT NULL
+                 AND start_datetime BETWEEN ? AND ?""",
+            (calendar_id, from_dt, to_dt),
+            fetchall=True,
+        ) or []
+        cancelled_pairs = {(r[0], r[1]) for r in cancelled_rows}
+        cur_d = d_from
+        while cur_d <= d_to:
+            d_str = cur_d.isoformat()
+            wd = cur_d.weekday()
+            for r_id, r_wd, r_st, r_en, r_sd in rec_rows:
+                if r_wd != wd or (r_sd and d_str < r_sd) or (r_id, d_str) in cancelled_pairs:
+                    continue
+                try:
+                    st_dt = datetime.fromisoformat(f"{d_str} {r_st}")
+                    en_d = (cur_d + timedelta(days=1)).isoformat() if r_en == "00:00:00" else d_str
+                    en_dt = datetime.fromisoformat(f"{en_d} {r_en}")
+                    occupied_hours += max(0.0, (en_dt - st_dt).total_seconds() / 3600.0)
+                except Exception:
+                    pass
+            cur_d += timedelta(days=1)
+
+        court_utilization_pct = round(min(100.0, (occupied_hours / total_capacity_slots) * 100.0), 2)
+
+        # Сравнение с прошлым периодом такой же длительности
+        prev_to = d_from - timedelta(days=1)
+        prev_from = prev_to - timedelta(days=days_count - 1)
+        prev = await self._compute_period_summary(calendar_id, prev_from.isoformat(), prev_to.isoformat())
+
+        return {
+            "from_date": from_date,
+            "to_date": to_date,
+            **cur,
+            "avg_booking_check": avg_booking_check,
+            "avg_student_payment": avg_student_payment,
+            "court_utilization_pct": court_utilization_pct,
+            "daily": daily,
+            "previous_period": {
+                "from_date": prev_from.isoformat(),
+                "to_date": prev_to.isoformat(),
+                "total_bookings": prev["total_bookings"],
+                "total_earned": prev["total_earned"],
+                "net_profit": prev["net_profit"],
+                "earned_change_pct": _pct_change(cur["total_earned"], prev["total_earned"]),
+                "net_profit_change_pct": _pct_change(cur["net_profit"], prev["net_profit"]),
+            },
+        }
+
+    async def get_extended_daily_details(self, calendar_id: str, target_date: str) -> dict:
+        bookings = await self.get_daily_booking_details(calendar_id, target_date)
+        playon_count = sum(1 for b in bookings if b["source"] == "PlayOn")
+        playon_earned = sum(b["amount"] for b in bookings if b["source"] == "PlayOn")
+        bot_count = sum(1 for b in bookings if b["source"] == "bot")
+        bot_earned = sum(b["amount"] for b in bookings if b["source"] == "bot")
+
+        summary = await self._compute_period_summary(calendar_id, target_date, target_date)
+        summary["playon_count"] = playon_count
+        summary["playon_earned"] = playon_earned
+        summary["bot_count"] = bot_count
+        summary["bot_earned"] = bot_earned
+
+        stu_rows = await self.execute(
+            """SELECT p.id, p.student_id, s.full_name, p.trainer_id, p.amount,
+                      p.payment_method, p.student_comment, p.admin_comment
+               FROM crm_student_payments p
+               LEFT JOIN crm_students s ON s.id = p.student_id
+               LEFT JOIN calendar_members cm ON cm.calendar_id = p.calendar_id AND cm.telegram_id = p.trainer_id
+               LEFT JOIN calendar_users cu ON cu.telegram_id = p.trainer_id
+               WHERE p.calendar_id=? AND p.paid_at=? AND COALESCE(p.status, 'active')='active'
+                 AND COALESCE(cm.employment_type, 'club') != 'rent'
+                 AND COALESCE(cu.is_independent, 0) = 0""",
+            (calendar_id, target_date),
+            fetchall=True,
+        ) or []
+        club_student_payments = [
+            {
+                "id": r[0], "student_id": r[1], "student_name": r[2], "trainer_id": r[3],
+                "amount": r[4], "payment_method": r[5], "student_comment": r[6], "admin_comment": r[7],
+            }
+            for r in stu_rows
+        ]
+
+        rent_rows = await self.execute(
+            """SELECT rp.id, rp.trainer_id, cu.full_name, rp.amount, rp.payment_method, rp.comment
+               FROM crm_trainer_rent_payments rp
+               LEFT JOIN calendar_users cu ON cu.telegram_id = rp.trainer_id
+               WHERE rp.calendar_id=? AND rp.paid_at=? AND COALESCE(rp.status, 'active')='active'""",
+            (calendar_id, target_date),
+            fetchall=True,
+        ) or []
+        trainer_rent_payments = [
+            {
+                "id": r[0], "trainer_id": r[1], "trainer_name": r[2],
+                "amount": r[3], "payment_method": r[4], "comment": r[5],
+            }
+            for r in rent_rows
+        ]
+
+        return {
+            "calendar_id": calendar_id,
+            "date": target_date,
+            "summary": summary,
+            "bookings": bookings,
+            "club_student_payments": club_student_payments,
+            "trainer_rent_payments": trainer_rent_payments,
+        }
+
+    async def get_finance_export_data(self, calendar_id: str, from_date: str, to_date: str) -> dict:
+        stats = await self.get_extended_monthly_stats(calendar_id, from_date, to_date)
+        trainers = await self.get_trainer_stats_breakdown(calendar_id, from_date, to_date)
+        expenses = await self.list_club_expenses(calendar_id, from_date, to_date)
+        payouts = await self.list_salary_payouts(calendar_id, from_date=from_date, to_date=to_date)
+        refunds = await self.list_refunds(calendar_id, from_date, to_date)
+        rent_payments = await self.get_trainer_rent_payments(calendar_id, from_date, to_date)
+
+        stu_pay_rows = await self.execute(
+            """SELECT p.id, s.full_name, cu.full_name, p.amount, p.paid_at, p.payment_method,
+                      p.status, p.student_comment, p.admin_comment
+               FROM crm_student_payments p
+               LEFT JOIN crm_students s ON s.id = p.student_id
+               LEFT JOIN calendar_members cm ON cm.calendar_id = p.calendar_id AND cm.telegram_id = p.trainer_id
+               LEFT JOIN calendar_users cu ON cu.telegram_id = p.trainer_id
+               WHERE p.calendar_id=? AND p.paid_at BETWEEN ? AND ?
+                 AND COALESCE(cm.employment_type, 'club') != 'rent'
+                 AND COALESCE(cu.is_independent, 0) = 0
+               ORDER BY p.paid_at DESC, p.id DESC""",
+            (calendar_id, from_date, to_date),
+            fetchall=True,
+        ) or []
+
+        return {
+            "stats": stats,
+            "trainers": trainers,
+            "student_payments": stu_pay_rows,
+            "rent_payments": rent_payments,
+            "expenses": expenses,
+            "payouts": payouts,
+            "refunds": refunds,
+        }

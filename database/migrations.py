@@ -202,10 +202,146 @@ async def _down_0004_market_trusted_seller(conn: aiosqlite.Connection) -> None:
         pass
 
 
+async def _up_0005_finance_and_content_admins(conn: aiosqlite.Connection) -> None:
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS content_admins (
+            telegram_id INTEGER PRIMARY KEY,
+            note TEXT NULL,
+            created_by INTEGER NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+
+    student_payment_alters = [
+        "ALTER TABLE crm_student_payments ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+        "ALTER TABLE crm_student_payments ADD COLUMN voided_by INTEGER NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN voided_at DATETIME NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN void_reason TEXT NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN payment_method TEXT NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN student_comment TEXT NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN admin_comment TEXT NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN prev_next_payment_date DATE NULL",
+        "ALTER TABLE crm_student_payments ADD COLUMN prev_status TEXT NULL",
+    ]
+    for stmt in student_payment_alters:
+        try:
+            await conn.execute(stmt)
+        except Exception:
+            pass
+
+    rent_payment_alters = [
+        "ALTER TABLE crm_trainer_rent_payments ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+        "ALTER TABLE crm_trainer_rent_payments ADD COLUMN voided_by INTEGER NULL",
+        "ALTER TABLE crm_trainer_rent_payments ADD COLUMN voided_at DATETIME NULL",
+        "ALTER TABLE crm_trainer_rent_payments ADD COLUMN void_reason TEXT NULL",
+        "ALTER TABLE crm_trainer_rent_payments ADD COLUMN payment_method TEXT NULL",
+        "ALTER TABLE crm_trainer_rent_payments ADD COLUMN admin_comment TEXT NULL",
+    ]
+    for stmt in rent_payment_alters:
+        try:
+            await conn.execute(stmt)
+        except Exception:
+            pass
+
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS crm_trainer_salary_rates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            calendar_id TEXT NOT NULL,
+            trainer_id INTEGER NOT NULL,
+            rate_type TEXT NOT NULL,
+            rate_value REAL NOT NULL,
+            effective_from DATE NOT NULL,
+            comment TEXT NULL,
+            created_by INTEGER NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_salary_rates_cal_tr_date ON crm_trainer_salary_rates (calendar_id, trainer_id, effective_from DESC)"
+    )
+
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS crm_trainer_salary_payouts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            calendar_id TEXT NOT NULL,
+            trainer_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            paid_at DATE NOT NULL,
+            period_from DATE NULL,
+            period_to DATE NULL,
+            payment_method TEXT NULL,
+            comment TEXT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            voided_by INTEGER NULL,
+            voided_at DATETIME NULL,
+            void_reason TEXT NULL,
+            created_by INTEGER NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_salary_payouts_cal_date ON crm_trainer_salary_payouts (calendar_id, paid_at)"
+    )
+
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS crm_club_expenses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            calendar_id TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount REAL NOT NULL,
+            expense_date DATE NOT NULL,
+            payment_method TEXT NULL,
+            comment TEXT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            voided_by INTEGER NULL,
+            voided_at DATETIME NULL,
+            void_reason TEXT NULL,
+            created_by INTEGER NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_club_expenses_cal_date ON crm_club_expenses (calendar_id, expense_date)"
+    )
+
+    await conn.execute(
+        """CREATE TABLE IF NOT EXISTS crm_refunds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            calendar_id TEXT NOT NULL,
+            student_id INTEGER NULL,
+            student_payment_id INTEGER NULL,
+            booking_id TEXT NULL,
+            amount REAL NOT NULL,
+            refund_date DATE NOT NULL,
+            payment_method TEXT NULL,
+            reason TEXT NOT NULL,
+            admin_comment TEXT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            voided_by INTEGER NULL,
+            voided_at DATETIME NULL,
+            void_reason TEXT NULL,
+            created_by INTEGER NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_crm_refunds_cal_date ON crm_refunds (calendar_id, refund_date)"
+    )
+
+
+async def _down_0005_finance_and_content_admins(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP TABLE IF EXISTS crm_refunds")
+    await conn.execute("DROP TABLE IF EXISTS crm_club_expenses")
+    await conn.execute("DROP TABLE IF EXISTS crm_trainer_salary_payouts")
+    await conn.execute("DROP TABLE IF EXISTS crm_trainer_salary_rates")
+    await conn.execute("DROP TABLE IF EXISTS content_admins")
+
+
 MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], Callable[[aiosqlite.Connection], Awaitable[None]]]] = [
     ("0002_feed_tables", _up_0002_feed_tables, _down_0002_feed_tables),
     ("0003_market_tables", _up_0003_market_tables, _down_0003_market_tables),
     ("0004_market_trusted_seller", _up_0004_market_trusted_seller, _down_0004_market_trusted_seller),
+    ("0005_finance_and_content_admins", _up_0005_finance_and_content_admins, _down_0005_finance_and_content_admins),
 ]
 
 

@@ -3,7 +3,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from calendar_api.auth import require_admin
+from calendar_api.auth import require_content_admin
 from config.feed_market import (
     MarketCategoryCreate,
     MarketCategoryResponse,
@@ -28,7 +28,7 @@ public_router = APIRouter(prefix="/market", tags=["Market"])
 admin_router = APIRouter(
     prefix="/admin/market",
     tags=["Admin Market"],
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_content_admin)],
     responses=ADMIN_RESPONSES,
 )
 

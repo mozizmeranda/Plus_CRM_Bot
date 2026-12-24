@@ -3,7 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from calendar_api.auth import require_admin
+from calendar_api.auth import require_content_admin
 from config.feed_market import (
     FeedPageResponse,
     FeedPostCreate,
@@ -22,7 +22,7 @@ public_router = APIRouter(prefix="/feed", tags=["Feed"])
 admin_router = APIRouter(
     prefix="/admin/feed",
     tags=["Admin Feed"],
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_content_admin)],
     responses=ADMIN_RESPONSES,
 )
 

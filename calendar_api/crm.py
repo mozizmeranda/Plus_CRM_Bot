@@ -1,28 +1,38 @@
 # calendar_api/crm.py
 import logging
+import traceback
 from datetime import date, datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from aiogram.types import BufferedInputFile
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 
-from calendar_api.crm_scheduler import notify_trainer_attendance_change
+from calendar_api.auth import get_all_content_admin_ids, require_content_admin
+from calendar_api.crm_scheduler import _send_tg_message, notify_trainer_attendance_change
+from calendar_api.excel_export import build_finance_workbook
 from calendar_api.helpers import require_calendar_access
 from config.crm import (
     AttendanceUpsert,
     CalendarMemberUpdate,
+    ClubExpenseCreate,
     GroupCreate,
     GroupUpdate,
     PollRulesUpdate,
+    RefundCreate,
+    SalaryPayoutCreate,
+    SalaryRateCreate,
     StudentCreate,
     StudentPanelAttendanceRequest,
     StudentPanelSettingsUpdate,
     StudentPaymentUpdate,
     StudentUpdate,
     TrainerRentPaymentCreate,
+    VoidPaymentRequest,
 )
 from database.crm_db import CANCELLATION_REASONS
 from database.database import db
+from utils import notify_admin
 
 logger = logging.getLogger(__name__)
 tashkent_tz = ZoneInfo("Asia/Tashkent")
@@ -191,7 +201,7 @@ async def update_student_payment(
 ):
     await _require_student_access(student_id, telegram_id)
     fields_set = body.model_fields_set
-    updated = await db.record_student_payment(
+    res = await db.record_student_payment_v2(
         student_id=student_id,
         payment_made=body.payment_made,
         next_payment_date=body.next_payment_date.isoformat() if body.next_payment_date else None,
@@ -199,9 +209,55 @@ async def update_student_payment(
         amount=body.amount,
         status_val=body.status,
         comment=body.comment,
+        student_comment=body.student_comment,
+        admin_comment=body.admin_comment,
+        payment_method=body.payment_method,
         paid_at=body.paid_at.isoformat() if body.paid_at else None,
     )
-    return updated
+    updated_stu = res["student"]
+    payment = res["payment"]
+
+    if body.payment_made and updated_stu and updated_stu.get("telegram_id"):
+        try:
+            amt_str = f"{int(payment['amount']):,}".replace(",", " ") if payment and payment.get("amount") else ""
+            msg_lines = ["✅ Оплата подтверждена!"]
+            if amt_str:
+                msg_lines.append(f"💳 Сумма: {amt_str} сум")
+            if updated_stu.get("next_payment_date"):
+                msg_lines.append(f"📅 Следующая оплата: {updated_stu['next_payment_date']}")
+            stu_note = (payment or {}).get("student_comment") or (payment or {}).get("comment")
+            if stu_note:
+                msg_lines.append(f"💬 Комментарий: {stu_note}")
+            await _send_tg_message(updated_stu["telegram_id"], "\n".join(msg_lines))
+        except Exception:
+            await notify_admin("update_student_payment_notify", traceback.format_exc(), {"student_id": student_id})
+
+    return updated_stu
+
+
+@router.get("/students/{student_id}/payments")
+async def get_student_payments(
+    student_id: int,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_student_access(student_id, telegram_id)
+    return await db.get_student_payments_history(student_id)
+
+
+@router.post("/student-payments/{payment_id}/void")
+async def void_student_payment(
+    payment_id: int,
+    body: VoidPaymentRequest,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    payment = await db.get_student_payment_by_id(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="Student payment not found")
+    await _require_student_access(payment["student_id"], telegram_id)
+    res = await db.void_student_payment(payment_id, voided_by=telegram_id, reason=body.reason)
+    if res["status"] == "already_voided":
+        raise HTTPException(status_code=409, detail="Payment is already voided")
+    return res
 
 
 @router.get("/trainers/me/earnings")
@@ -235,6 +291,8 @@ async def create_trainer_rent_payment(
         next_payment_date=body.next_payment_date.isoformat() if body.next_payment_date else None,
         comment=body.comment,
         created_by=telegram_id,
+        payment_method=body.payment_method,
+        admin_comment=body.admin_comment,
     )
 
 
@@ -253,6 +311,289 @@ async def list_trainer_rent_payments(
         from_date=from_date.isoformat() if from_date else None,
         to_date=to_date.isoformat() if to_date else None,
     )
+
+
+@router.post("/calendars/{calendar_id}/trainer-rent-payments/{payment_id}/void")
+async def void_trainer_rent_payment(
+    calendar_id: str,
+    payment_id: int,
+    body: VoidPaymentRequest,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    role = await db.get_member_role(calendar_id, telegram_id)
+    if role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied: admin role required")
+    res = await db.void_trainer_rent_payment(calendar_id, payment_id, voided_by=telegram_id, reason=body.reason)
+    if res["status"] == "not_found":
+        raise HTTPException(status_code=404, detail="Trainer rent payment not found")
+    if res["status"] == "already_voided":
+        raise HTTPException(status_code=409, detail="Payment is already voided")
+    return res
+
+
+async def _require_cal_admin(calendar_id: str, telegram_id: int) -> None:
+    role = await db.get_member_role(calendar_id, telegram_id)
+    if role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied: admin role required")
+
+
+@router.get("/calendars/{calendar_id}/stats/trainers")
+async def get_calendar_trainer_stats(
+    calendar_id: str,
+    from_date: date = Query(...),
+    to_date: date = Query(...),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.get_trainer_stats_breakdown(calendar_id, from_date.isoformat(), to_date.isoformat())
+
+
+@router.post("/calendars/{calendar_id}/trainer-salary-rates", status_code=201)
+async def create_trainer_salary_rate(
+    calendar_id: str,
+    body: SalaryRateCreate,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.create_salary_rate(
+        calendar_id=calendar_id,
+        trainer_id=body.trainer_id,
+        rate_type=body.rate_type,
+        rate_value=body.rate_value,
+        effective_from=body.effective_from.isoformat(),
+        comment=body.comment,
+        created_by=telegram_id,
+    )
+
+
+@router.get("/calendars/{calendar_id}/trainer-salary-rates")
+async def list_trainer_salary_rates(
+    calendar_id: str,
+    trainer_id: Optional[int] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.list_salary_rates(calendar_id, trainer_id=trainer_id)
+
+
+@router.post("/calendars/{calendar_id}/trainer-salary-payouts", status_code=201)
+async def create_trainer_salary_payout(
+    calendar_id: str,
+    body: SalaryPayoutCreate,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    today_str = datetime.now(tashkent_tz).date().isoformat()
+    return await db.create_salary_payout(
+        calendar_id=calendar_id,
+        trainer_id=body.trainer_id,
+        amount=body.amount,
+        paid_at=body.paid_at.isoformat() if body.paid_at else today_str,
+        period_from=body.period_from.isoformat() if body.period_from else None,
+        period_to=body.period_to.isoformat() if body.period_to else None,
+        payment_method=body.payment_method,
+        comment=body.comment,
+        created_by=telegram_id,
+    )
+
+
+@router.get("/calendars/{calendar_id}/trainer-salary-payouts")
+async def list_trainer_salary_payouts(
+    calendar_id: str,
+    trainer_id: Optional[int] = Query(default=None),
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.list_salary_payouts(
+        calendar_id,
+        trainer_id=trainer_id,
+        from_date=from_date.isoformat() if from_date else None,
+        to_date=to_date.isoformat() if to_date else None,
+    )
+
+
+@router.post("/calendars/{calendar_id}/trainer-salary-payouts/{payout_id}/void")
+async def void_trainer_salary_payout(
+    calendar_id: str,
+    payout_id: int,
+    body: VoidPaymentRequest,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    res = await db.void_salary_payout(calendar_id, payout_id, voided_by=telegram_id, reason=body.reason)
+    if res["status"] == "not_found":
+        raise HTTPException(status_code=404, detail="Salary payout not found")
+    if res["status"] == "already_voided":
+        raise HTTPException(status_code=409, detail="Payout is already voided")
+    return res
+
+
+@router.post("/calendars/{calendar_id}/expenses", status_code=201)
+async def create_club_expense(
+    calendar_id: str,
+    body: ClubExpenseCreate,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    today_str = datetime.now(tashkent_tz).date().isoformat()
+    return await db.create_club_expense(
+        calendar_id=calendar_id,
+        category=body.category,
+        amount=body.amount,
+        expense_date=body.expense_date.isoformat() if body.expense_date else today_str,
+        payment_method=body.payment_method,
+        comment=body.comment,
+        created_by=telegram_id,
+    )
+
+
+@router.get("/calendars/{calendar_id}/expenses")
+async def list_club_expenses(
+    calendar_id: str,
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.list_club_expenses(
+        calendar_id,
+        from_date=from_date.isoformat() if from_date else None,
+        to_date=to_date.isoformat() if to_date else None,
+        category=category,
+    )
+
+
+@router.post("/calendars/{calendar_id}/expenses/{expense_id}/void")
+async def void_club_expense(
+    calendar_id: str,
+    expense_id: int,
+    body: VoidPaymentRequest,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    res = await db.void_club_expense(calendar_id, expense_id, voided_by=telegram_id, reason=body.reason)
+    if res["status"] == "not_found":
+        raise HTTPException(status_code=404, detail="Expense not found")
+    if res["status"] == "already_voided":
+        raise HTTPException(status_code=409, detail="Expense is already voided")
+    return res
+
+
+@router.post("/calendars/{calendar_id}/refunds", status_code=201)
+async def create_refund(
+    calendar_id: str,
+    body: RefundCreate,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    today_str = datetime.now(tashkent_tz).date().isoformat()
+    return await db.create_refund(
+        calendar_id=calendar_id,
+        amount=body.amount,
+        refund_date=body.refund_date.isoformat() if body.refund_date else today_str,
+        reason=body.reason,
+        student_id=body.student_id,
+        student_payment_id=body.student_payment_id,
+        booking_id=body.booking_id,
+        payment_method=body.payment_method,
+        admin_comment=body.admin_comment,
+        created_by=telegram_id,
+    )
+
+
+@router.get("/calendars/{calendar_id}/refunds")
+async def list_refunds(
+    calendar_id: str,
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.list_refunds(
+        calendar_id,
+        from_date=from_date.isoformat() if from_date else None,
+        to_date=to_date.isoformat() if to_date else None,
+    )
+
+
+@router.post("/calendars/{calendar_id}/refunds/{refund_id}/void")
+async def void_refund(
+    calendar_id: str,
+    refund_id: int,
+    body: VoidPaymentRequest,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    res = await db.void_refund(calendar_id, refund_id, voided_by=telegram_id, reason=body.reason)
+    if res["status"] == "not_found":
+        raise HTTPException(status_code=404, detail="Refund not found")
+    if res["status"] == "already_voided":
+        raise HTTPException(status_code=409, detail="Refund is already voided")
+    return res
+
+
+@router.get("/calendars/{calendar_id}/stats/export-excel")
+async def export_finance_excel(
+    calendar_id: str,
+    from_date: date = Query(...),
+    to_date: date = Query(...),
+    _admin_id: int = Depends(require_content_admin),
+):
+    try:
+        data = await db.get_finance_export_data(calendar_id, from_date.isoformat(), to_date.isoformat())
+        xlsx_bytes = build_finance_workbook(calendar_id, data)
+        filename = f"finance_{calendar_id}_{from_date}_{to_date}.xlsx"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except Exception:
+        await notify_admin("export_finance_excel", traceback.format_exc(), {"calendar_id": calendar_id})
+        raise HTTPException(status_code=500, detail="Failed to export Excel")
+
+
+@router.post("/calendars/{calendar_id}/stats/export-excel/send")
+async def send_finance_excel_to_admins(
+    calendar_id: str,
+    from_date: date = Query(...),
+    to_date: date = Query(...),
+    _admin_id: int = Depends(require_content_admin),
+):
+    try:
+        data = await db.get_finance_export_data(calendar_id, from_date.isoformat(), to_date.isoformat())
+        xlsx_bytes = build_finance_workbook(calendar_id, data)
+        filename = f"finance_{calendar_id}_{from_date}_{to_date}.xlsx"
+    except Exception:
+        await notify_admin("send_finance_excel_build", traceback.format_exc(), {"calendar_id": calendar_id})
+        raise HTTPException(status_code=500, detail="Failed to build Excel")
+
+    from telegram_bot.bot_app import bot
+
+    admin_ids = await get_all_content_admin_ids()
+    sent_to = []
+    failed = []
+    for chat_id in admin_ids:
+        try:
+            doc = BufferedInputFile(xlsx_bytes, filename=filename)
+            await bot.send_document(
+                chat_id=chat_id,
+                document=doc,
+                caption=f"📊 Финансовый отчёт ({calendar_id}) за {from_date} — {to_date}",
+            )
+            sent_to.append(chat_id)
+        except Exception as exc:
+            failed.append({"telegram_id": chat_id, "error": str(exc)})
+            await notify_admin(
+                "send_finance_excel_to_admin",
+                traceback.format_exc(),
+                {"chat_id": chat_id, "calendar_id": calendar_id},
+            )
+
+    return {"filename": filename, "sent_to": sent_to, "failed": failed}
 
 
 # ─── 4. Trainers, Members, Poll Rules, Attendance, Cancellation Reasons ──────

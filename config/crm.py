@@ -1,6 +1,6 @@
 # config/crm.py
 from datetime import date
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -53,7 +53,14 @@ class StudentPaymentUpdate(BaseModel):
     amount: Optional[float] = None
     status: Optional[str] = None
     comment: Optional[str] = None
+    student_comment: Optional[str] = None
+    admin_comment: Optional[str] = None
+    payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
     paid_at: Optional[date] = None
+
+
+class VoidPaymentRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=500, description="Причина отмены (обязательно)")
 
 
 class TrainerRentPaymentCreate(BaseModel):
@@ -62,6 +69,45 @@ class TrainerRentPaymentCreate(BaseModel):
     paid_at: Optional[date] = None
     next_payment_date: Optional[date] = None
     comment: Optional[str] = None
+    admin_comment: Optional[str] = None
+    payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
+
+
+class SalaryRateCreate(BaseModel):
+    trainer_id: int
+    rate_type: Literal["percent", "per_session", "fixed"]
+    rate_value: float = Field(..., ge=0)
+    effective_from: date
+    comment: Optional[str] = None
+
+
+class SalaryPayoutCreate(BaseModel):
+    trainer_id: int
+    amount: float = Field(..., gt=0)
+    paid_at: Optional[date] = None
+    period_from: Optional[date] = None
+    period_to: Optional[date] = None
+    payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
+    comment: Optional[str] = None
+
+
+class ClubExpenseCreate(BaseModel):
+    category: Literal["rent", "utilities", "balls", "repair", "other"]
+    amount: float = Field(..., gt=0)
+    expense_date: Optional[date] = None
+    payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
+    comment: Optional[str] = None
+
+
+class RefundCreate(BaseModel):
+    amount: float = Field(..., gt=0)
+    refund_date: Optional[date] = None
+    reason: str = Field(..., min_length=1, max_length=500)
+    student_id: Optional[int] = None
+    student_payment_id: Optional[int] = None
+    booking_id: Optional[str] = None
+    payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
+    admin_comment: Optional[str] = None
 
 
 class CalendarMemberUpdate(BaseModel):

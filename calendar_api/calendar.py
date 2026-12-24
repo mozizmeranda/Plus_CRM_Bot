@@ -104,12 +104,7 @@ async def get_calendar_stats_details(
     if role != "admin":
         raise HTTPException(status_code=403, detail="Access denied: admin role required")
 
-    items = await db.get_daily_booking_details(calendar_id, target_date.isoformat())
-    return {
-        "calendar_id": calendar_id,
-        "date": target_date.isoformat(),
-        "bookings": items,
-    }
+    return await db.get_extended_daily_details(calendar_id, target_date.isoformat())
 
 
 @router.get("/{calendar_id}/events")

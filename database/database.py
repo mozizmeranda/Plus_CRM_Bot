@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from calendar_api.grid_utils import _build_cancelled_pairs, _build_grid
 from database.crm_db import CRMDbMixin, run_crm_migrations
 from database.feed_market_db import FeedMarketDbMixin
+from database.finance_db import FinanceDbMixin
 from database.migrations import run_migrations
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ def serialized_transaction(func):
     return wrapper
 
 
-class Database(CRMDbMixin, FeedMarketDbMixin):
+class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
 
     def __init__(self, db_name: str = "users.db"):
         self.path_to_db = os.path.join(os.path.dirname(__file__), db_name)
@@ -1275,65 +1276,8 @@ class Database(CRMDbMixin, FeedMarketDbMixin):
             return None
 
     async def get_monthly_stats(self, calendar_id: str, from_date: str, to_date: str) -> dict:
-        """
-        Возвращает расширенную статистику заработков за период:
-        bookings_earned + trainer_rent_earned + club_students_earned = total_earned.
-        from_date / to_date — строки 'YYYY-MM-DD'.
-        """
         try:
-            rows = await self.execute(
-                """
-                SELECT booking_date, COUNT(*) as bookings_count, COALESCE(SUM(price), 0) as total_earned
-                FROM bookings
-                WHERE location = ? AND booking_date BETWEEN ? AND ?
-                GROUP BY booking_date
-                ORDER BY booking_date
-                """,
-                (calendar_id, from_date, to_date),
-                fetchall=True,
-            )
-            daily = [
-                {"date": r[0], "bookings_count": r[1], "total_earned": r[2]}
-                for r in (rows or [])
-            ]
-            total_bookings = sum(d["bookings_count"] for d in daily)
-            bookings_earned = sum(d["total_earned"] for d in daily)
-
-            rent_row = await self.execute(
-                """SELECT COALESCE(SUM(amount), 0) FROM crm_trainer_rent_payments
-                   WHERE calendar_id = ? AND paid_at BETWEEN ? AND ?""",
-                (calendar_id, from_date, to_date),
-                fetchone=True,
-            )
-            trainer_rent_earned = rent_row[0] if rent_row else 0
-
-            club_stu_row = await self.execute(
-                """SELECT COALESCE(SUM(p.amount), 0)
-                   FROM crm_student_payments p
-                   LEFT JOIN calendar_members cm
-                     ON cm.calendar_id = p.calendar_id AND cm.telegram_id = p.trainer_id
-                   LEFT JOIN calendar_users cu
-                     ON cu.telegram_id = p.trainer_id
-                   WHERE p.calendar_id = ?
-                     AND p.paid_at BETWEEN ? AND ?
-                     AND COALESCE(cm.employment_type, 'club') != 'rent'
-                     AND COALESCE(cu.is_independent, 0) = 0""",
-                (calendar_id, from_date, to_date),
-                fetchone=True,
-            )
-            club_students_earned = club_stu_row[0] if club_stu_row else 0
-            total_earned = bookings_earned + trainer_rent_earned + club_students_earned
-
-            return {
-                "from_date": from_date,
-                "to_date": to_date,
-                "total_bookings": total_bookings,
-                "bookings_earned": bookings_earned,
-                "trainer_rent_earned": trainer_rent_earned,
-                "club_students_earned": club_students_earned,
-                "total_earned": total_earned,
-                "daily": daily,
-            }
+            return await self.get_extended_monthly_stats(calendar_id, from_date, to_date)
         except Exception:
             logger.exception("get_monthly_stats failed: calendar_id=%s", calendar_id)
             return {
@@ -1344,6 +1288,13 @@ class Database(CRMDbMixin, FeedMarketDbMixin):
                 "trainer_rent_earned": 0,
                 "club_students_earned": 0,
                 "total_earned": 0,
+                "refunds_total": 0,
+                "expenses_total": 0,
+                "salaries_total": 0,
+                "net_profit": 0,
+                "avg_booking_check": 0.0,
+                "avg_student_payment": 0.0,
+                "court_utilization_pct": 0.0,
                 "daily": [],
             }
 

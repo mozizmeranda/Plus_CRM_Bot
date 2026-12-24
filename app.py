@@ -36,6 +36,7 @@ from calendar_api.crm import router as crm_router
 from calendar_api.crm_scheduler import crm_background_loop
 from calendar_api.feed import public_router as feed_public_router, admin_router as feed_admin_router
 from calendar_api.market import public_router as market_public_router, admin_router as market_admin_router
+from calendar_api.content_admins import router as content_admins_router
 
 from slowapi import Limiter
 from slowapi.util import get_remote_address
@@ -114,6 +115,7 @@ app.include_router(feed_public_router)
 app.include_router(feed_admin_router)
 app.include_router(market_public_router)
 app.include_router(market_admin_router)
+app.include_router(content_admins_router)
 app.include_router(admin_router)
 
 

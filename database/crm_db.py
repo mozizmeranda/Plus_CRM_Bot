@@ -692,10 +692,12 @@ class CRMDbMixin:
     async def get_trainer_earnings(
         self, trainer_id: int, from_date: Optional[str] = None, to_date: Optional[str] = None
     ) -> dict:
-        sql = """SELECT p.id, p.student_id, s.full_name, p.calendar_id, p.amount, p.paid_at, p.next_payment_date, p.comment, p.created_at
+        sql = """SELECT p.id, p.student_id, s.full_name, p.calendar_id, p.amount, p.paid_at,
+                        p.next_payment_date, p.comment, p.student_comment, p.admin_comment,
+                        p.payment_method, p.created_at
                  FROM crm_student_payments p
                  LEFT JOIN crm_students s ON s.id = p.student_id
-                 WHERE p.trainer_id=?"""
+                 WHERE p.trainer_id=? AND COALESCE(p.status, 'active')='active'"""
         params: list = [trainer_id]
         if from_date:
             sql += " AND p.paid_at >= ?"
@@ -716,7 +718,10 @@ class CRMDbMixin:
                 "paid_at": r[5],
                 "next_payment_date": r[6],
                 "comment": r[7],
-                "created_at": r[8],
+                "student_comment": r[8],
+                "admin_comment": r[9],
+                "payment_method": r[10],
+                "created_at": r[11],
             }
             for r in rows
         ]
@@ -736,19 +741,26 @@ class CRMDbMixin:
         next_payment_date: Optional[str],
         comment: Optional[str],
         created_by: int,
+        payment_method: Optional[str] = None,
+        admin_comment: Optional[str] = None,
     ) -> dict:
         async with self._tx_lock:
             await self.connection.execute(
                 """INSERT INTO crm_trainer_rent_payments
-                   (calendar_id, trainer_id, amount, paid_at, next_payment_date, comment, created_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (calendar_id, trainer_id, amount, paid_at, next_payment_date, comment, created_by),
+                   (calendar_id, trainer_id, amount, paid_at, next_payment_date, comment,
+                    payment_method, admin_comment, status, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+                (
+                    calendar_id, trainer_id, amount, paid_at, next_payment_date,
+                    comment, payment_method, admin_comment, created_by,
+                ),
             )
             await self.connection.commit()
             row = await self.execute("SELECT last_insert_rowid()", fetchone=True)
             rec_id = row[0]
         r = await self.execute(
-            """SELECT id, calendar_id, trainer_id, amount, paid_at, next_payment_date, comment, created_by, created_at
+            """SELECT id, calendar_id, trainer_id, amount, paid_at, next_payment_date,
+                      comment, payment_method, admin_comment, status, created_by, created_at
                FROM crm_trainer_rent_payments WHERE id=?""",
             (rec_id,),
             fetchone=True,
@@ -761,15 +773,20 @@ class CRMDbMixin:
             "paid_at": r[4],
             "next_payment_date": r[5],
             "comment": r[6],
-            "created_by": r[7],
-            "created_at": r[8],
+            "payment_method": r[7],
+            "admin_comment": r[8],
+            "status": r[9] or "active",
+            "created_by": r[10],
+            "created_at": r[11],
         }
 
     async def get_trainer_rent_payments(
         self, calendar_id: str, from_date: Optional[str] = None, to_date: Optional[str] = None
     ) -> List[dict]:
         sql = """SELECT rp.id, rp.calendar_id, rp.trainer_id, cu.full_name, rp.amount,
-                        rp.paid_at, rp.next_payment_date, rp.comment, rp.created_by, rp.created_at
+                        rp.paid_at, rp.next_payment_date, rp.comment, rp.payment_method,
+                        rp.admin_comment, rp.status, rp.voided_by, rp.voided_at, rp.void_reason,
+                        rp.created_by, rp.created_at
                  FROM crm_trainer_rent_payments rp
                  LEFT JOIN calendar_users cu ON cu.telegram_id = rp.trainer_id
                  WHERE rp.calendar_id=?"""
@@ -792,8 +809,14 @@ class CRMDbMixin:
                 "paid_at": r[5],
                 "next_payment_date": r[6],
                 "comment": r[7],
-                "created_by": r[8],
-                "created_at": r[9],
+                "payment_method": r[8],
+                "admin_comment": r[9],
+                "status": r[10] or "active",
+                "voided_by": r[11],
+                "voided_at": r[12],
+                "void_reason": r[13],
+                "created_by": r[14],
+                "created_at": r[15],
             }
             for r in rows
         ]
@@ -1367,14 +1390,21 @@ class CRMDbMixin:
             for r in att_rows[:10]
         ]
         pay_rows = await self.execute(
-            """SELECT amount, paid_at, next_payment_date, comment
-               FROM crm_student_payments WHERE student_id=?
+            """SELECT amount, paid_at, next_payment_date, COALESCE(student_comment, comment), payment_method
+               FROM crm_student_payments
+               WHERE student_id=? AND COALESCE(status, 'active')='active'
                ORDER BY paid_at DESC, id DESC LIMIT 5""",
             (student["id"],),
             fetchall=True,
         ) or []
         recent_payments = [
-            {"amount": r[0], "paid_at": r[1], "next_payment_date": r[2], "comment": r[3]}
+            {
+                "amount": r[0],
+                "paid_at": r[1],
+                "next_payment_date": r[2],
+                "comment": r[3],
+                "payment_method": r[4],
+            }
             for r in pay_rows
         ]
 
