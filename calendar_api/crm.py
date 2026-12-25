@@ -2,7 +2,7 @@
 import logging
 import traceback
 from datetime import date, datetime
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 from aiogram.types import BufferedInputFile
@@ -353,6 +353,88 @@ async def get_my_earnings(
     )
 
 
+@router.get("/trainers/me/finance")
+async def get_my_finance(
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    today = datetime.now(tashkent_tz).date()
+    f_d = from_date.isoformat() if from_date else today.replace(day=1).isoformat()
+    t_d = to_date.isoformat() if to_date else today.isoformat()
+    if f_d > t_d:
+        raise HTTPException(status_code=422, detail="from_date must be <= to_date")
+    return await db.get_trainer_finance_summary(telegram_id, f_d, t_d)
+
+
+@router.get("/finance/overview")
+async def get_owner_finance_overview(
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    today = datetime.now(tashkent_tz).date()
+    f_d = from_date.isoformat() if from_date else today.replace(day=1).isoformat()
+    t_d = to_date.isoformat() if to_date else today.isoformat()
+    if f_d > t_d:
+        raise HTTPException(status_code=422, detail="from_date must be <= to_date")
+    return await db.get_owner_finance_overview(telegram_id, f_d, t_d)
+
+
+@router.get("/calendars/{calendar_id}/finance/ledger")
+async def get_calendar_finance_ledger(
+    calendar_id: str,
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    entry_type: Optional[Literal["booking", "student_payment", "trainer_rent", "club_expense", "salary_payout", "refund"]] = Query(default=None),
+    payment_method: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    today = datetime.now(tashkent_tz).date()
+    f_d = from_date.isoformat() if from_date else today.replace(day=1).isoformat()
+    t_d = to_date.isoformat() if to_date else today.isoformat()
+    if f_d > t_d:
+        raise HTTPException(status_code=422, detail="from_date must be <= to_date")
+    return await db.get_finance_ledger(
+        calendar_id, f_d, t_d,
+        entry_type=entry_type,
+        payment_method=payment_method,
+        category=category,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/calendars/{calendar_id}/finance/timeseries")
+async def get_calendar_finance_timeseries(
+    calendar_id: str,
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    group_by: Literal["day", "month"] = Query(default="day"),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    today = datetime.now(tashkent_tz).date()
+    f_d = from_date.isoformat() if from_date else today.replace(day=1).isoformat()
+    t_d = to_date.isoformat() if to_date else today.isoformat()
+    if f_d > t_d:
+        raise HTTPException(status_code=422, detail="from_date must be <= to_date")
+    return await db.get_finance_timeseries(calendar_id, f_d, t_d, group_by=group_by)
+
+
+@router.get("/calendars/{calendar_id}/trainer-rent/debtors")
+async def get_calendar_trainer_rent_debtors(
+    calendar_id: str,
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    await _require_cal_admin(calendar_id, telegram_id)
+    return await db.get_trainer_rent_debtors(calendar_id)
+
+
 @router.post("/calendars/{calendar_id}/trainer-rent-payments", status_code=201)
 async def create_trainer_rent_payment(
     calendar_id: str,
@@ -485,6 +567,8 @@ async def create_trainer_salary_payout(
         payment_method=body.payment_method,
         comment=body.comment,
         created_by=telegram_id,
+        trainer_comment=body.trainer_comment,
+        admin_comment=body.admin_comment,
     )
 
 
@@ -581,7 +665,7 @@ async def create_refund(
 ):
     await _require_cal_admin(calendar_id, telegram_id)
     today_str = datetime.now(tashkent_tz).date().isoformat()
-    return await db.create_refund(
+    res = await db.create_refund(
         calendar_id=calendar_id,
         amount=body.amount,
         refund_date=body.refund_date.isoformat() if body.refund_date else today_str,
@@ -593,6 +677,9 @@ async def create_refund(
         admin_comment=body.admin_comment,
         created_by=telegram_id,
     )
+    if res.get("status") == "error":
+        raise HTTPException(status_code=res["code"], detail=res["detail"])
+    return res["refund"]
 
 
 @router.get("/calendars/{calendar_id}/refunds")

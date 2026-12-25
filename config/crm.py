@@ -109,6 +109,14 @@ class SalaryPayoutCreate(BaseModel):
     period_to: Optional[date] = None
     payment_method: Optional[Literal["cash", "click", "payme", "transfer", "card"]] = None
     comment: Optional[str] = None
+    trainer_comment: Optional[str] = None
+    admin_comment: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_period(self) -> "SalaryPayoutCreate":
+        if self.period_from and self.period_to and self.period_from > self.period_to:
+            raise ValueError("period_from must be <= period_to")
+        return self
 
 
 class ClubExpenseCreate(BaseModel):

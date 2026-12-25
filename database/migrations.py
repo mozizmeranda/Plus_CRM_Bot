@@ -400,6 +400,34 @@ async def _down_0007_calendar_users_is_trainer(conn: aiosqlite.Connection) -> No
         pass
 
 
+async def _up_0008_salary_comments_and_refund_trainer(conn: aiosqlite.Connection) -> None:
+    for stmt in (
+        "ALTER TABLE crm_trainer_salary_payouts ADD COLUMN trainer_comment TEXT NULL",
+        "ALTER TABLE crm_trainer_salary_payouts ADD COLUMN admin_comment TEXT NULL",
+        "ALTER TABLE crm_refunds ADD COLUMN trainer_id INTEGER NULL",
+    ):
+        try:
+            await conn.execute(stmt)
+        except Exception:
+            pass
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_crm_refunds_trainer ON crm_refunds (trainer_id, refund_date)"
+    )
+
+
+async def _down_0008_salary_comments_and_refund_trainer(conn: aiosqlite.Connection) -> None:
+    await conn.execute("DROP INDEX IF EXISTS ix_crm_refunds_trainer")
+    for stmt in (
+        "ALTER TABLE crm_refunds DROP COLUMN trainer_id",
+        "ALTER TABLE crm_trainer_salary_payouts DROP COLUMN admin_comment",
+        "ALTER TABLE crm_trainer_salary_payouts DROP COLUMN trainer_comment",
+    ):
+        try:
+            await conn.execute(stmt)
+        except Exception:
+            pass
+
+
 MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], Callable[[aiosqlite.Connection], Awaitable[None]]]] = [
     ("0002_feed_tables", _up_0002_feed_tables, _down_0002_feed_tables),
     ("0003_market_tables", _up_0003_market_tables, _down_0003_market_tables),
@@ -407,6 +435,7 @@ MIGRATIONS: List[Tuple[str, Callable[[aiosqlite.Connection], Awaitable[None]], C
     ("0005_finance_and_content_admins", _up_0005_finance_and_content_admins, _down_0005_finance_and_content_admins),
     ("0006_subscriptions_groups_pause", _up_0006_subscriptions_groups_pause, _down_0006_subscriptions_groups_pause),
     ("0007_calendar_users_is_trainer", _up_0007_calendar_users_is_trainer, _down_0007_calendar_users_is_trainer),
+    ("0008_salary_comments_and_refund_trainer", _up_0008_salary_comments_and_refund_trainer, _down_0008_salary_comments_and_refund_trainer),
 ]
 
 

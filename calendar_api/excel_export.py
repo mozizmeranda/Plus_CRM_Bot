@@ -132,14 +132,39 @@ def build_finance_workbook(calendar_id: str, data: dict) -> bytes:
         for e in data["expenses"]
     ]
 
-    sal_rows = [["ID", "Тренер", "Сумма", "Дата", "Метод", "Статус", "Комментарий"]] + [
-        [p["id"], p.get("trainer_name") or p["trainer_id"], p["amount"], p["paid_at"], p.get("payment_method") or "", p["status"], p.get("comment") or ""]
+    sal_rows = [["ID", "Тренер", "Сумма", "Дата", "Период с", "Период по", "Метод", "Статус", "Заметка тренеру", "Заметка админу"]] + [
+        [
+            p["id"],
+            p.get("trainer_name") or p["trainer_id"],
+            p["amount"],
+            p["paid_at"],
+            p.get("period_from") or "",
+            p.get("period_to") or "",
+            p.get("payment_method") or "",
+            p["status"],
+            p.get("trainer_comment") or p.get("comment") or "",
+            p.get("admin_comment") or "",
+        ]
         for p in data["payouts"]
     ]
 
     ref_rows = [["ID", "Сумма", "Дата", "Метод", "Статус", "Причина", "Комментарий"]] + [
         [r["id"], r["amount"], r["refund_date"], r.get("payment_method") or "", r["status"], r["reason"], r.get("admin_comment") or ""]
         for r in data["refunds"]
+    ]
+
+    ledger_rows = [["Дата", "Тип", "Направление", "Сумма", "Метод", "Категория", "Описание", "Комментарий"]] + [
+        [
+            item["date"],
+            item["entry_type"],
+            item["direction"],
+            item["amount"],
+            item.get("payment_method") or "",
+            item.get("category") or "",
+            item.get("title") or "",
+            item.get("comment") or "",
+        ]
+        for item in data.get("ledger", [])
     ]
 
     sub_rows = [
@@ -156,6 +181,7 @@ def build_finance_workbook(calendar_id: str, data: dict) -> bytes:
     return build_xlsx_bytes([
         ("Сводка", summary_rows),
         ("Абонементы", sub_rows),
+        ("Журнал операций", ledger_rows),
         ("Брони по дням", daily_rows),
         ("Оплаты учеников", stu_rows),
         ("Аренда тренеров", rent_rows),

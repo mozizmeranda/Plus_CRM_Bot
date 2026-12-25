@@ -887,10 +887,23 @@ class CRMDbMixin:
             for r in rows
         ]
         gross = sum(p["amount"] or 0 for p in payments)
-        refunded = sum(p["refunded_amount"] or 0 for p in payments)
+        linked_refunded = sum(p["refunded_amount"] or 0 for p in payments)
+
+        unlinked_sql = """SELECT COALESCE(SUM(amount), 0) FROM crm_refunds
+                          WHERE trainer_id=? AND student_payment_id IS NULL AND status='active'"""
+        unlinked_params: list = [trainer_id]
+        if from_date:
+            unlinked_sql += " AND refund_date >= ?"
+            unlinked_params.append(from_date)
+        if to_date:
+            unlinked_sql += " AND refund_date <= ?"
+            unlinked_params.append(to_date)
+        u_row = await self.execute(unlinked_sql, tuple(unlinked_params), fetchone=True)
+        unlinked_refunded = u_row[0] if u_row else 0
+        refunded = linked_refunded + unlinked_refunded
         return {
             "trainer_id": trainer_id,
-            "total_earned": gross - refunded,
+            "total_earned": max(0, gross - refunded),
             "gross_earned": gross,
             "refunded_total": refunded,
             "payments_count": len(payments),
