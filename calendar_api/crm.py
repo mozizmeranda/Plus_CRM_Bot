@@ -59,6 +59,12 @@ async def search_students(
     calendar_id: Optional[str] = Query(default=None),
     status: Optional[str] = Query(default=None),
     billing_type: Optional[str] = Query(default=None),
+    group_id: Optional[int] = Query(default=None),
+    without_group: bool = Query(default=False),
+    trainer_id: Optional[int] = Query(default=None),
+    day_of_week: Optional[int] = Query(default=None, ge=0, le=6),
+    time_from: Optional[str] = Query(default=None, description="HH:MM"),
+    time_to: Optional[str] = Query(default=None, description="HH:MM"),
     limit: int = Query(default=30, ge=1, le=200),
     telegram_id: int = Header(..., alias="X-Telegram-Id"),
 ):
@@ -68,6 +74,12 @@ async def search_students(
         calendar_id=calendar_id,
         status=status,
         billing_type=billing_type,
+        group_id=group_id,
+        without_group=without_group,
+        trainer_id=trainer_id,
+        day_of_week=day_of_week,
+        time_from=time_from,
+        time_to=time_to,
         limit=limit,
     )
 
@@ -206,6 +218,31 @@ async def upcoming_payments(
     telegram_id: int = Header(..., alias="X-Telegram-Id"),
 ):
     return await db.get_upcoming_payments(telegram_id, calendar_id=calendar_id, days_ahead=days_ahead)
+
+
+@router.get("/payments/overview")
+async def payments_overview(
+    calendar_id: Optional[str] = Query(default=None),
+    group_id: Optional[int] = Query(default=None),
+    without_group: bool = Query(default=False),
+    trainer_id: Optional[int] = Query(default=None),
+    payment_state: str = Query(default="all", description="all | paid | debtors | overdue | paused | per_session"),
+    q: str = Query(default=""),
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    telegram_id: int = Header(..., alias="X-Telegram-Id"),
+):
+    return await db.get_payments_overview(
+        requester_id=telegram_id,
+        calendar_id=calendar_id,
+        group_id=group_id,
+        without_group=without_group,
+        trainer_id=trainer_id,
+        payment_state=payment_state,
+        q=q,
+        from_date=from_date.isoformat() if from_date else None,
+        to_date=to_date.isoformat() if to_date else None,
+    )
 
 
 @router.patch("/students/{student_id}/payment")

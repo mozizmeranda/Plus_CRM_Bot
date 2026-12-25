@@ -94,9 +94,10 @@ def build_xlsx_bytes(sheets: List[Tuple[str, List[List[Any]]]]) -> bytes:
 
 def build_finance_workbook(calendar_id: str, data: dict) -> bytes:
     s = data["stats"]
+    cal_label = data.get("calendar_name") or calendar_id
     summary_rows = [
         ["Показатель", "Значение"],
-        ["Локация", calendar_id],
+        ["Локация", cal_label],
         ["Период с", s["from_date"]],
         ["Период по", s["to_date"]],
         ["Брони кортов (кол-во)", s["total_bookings"]],

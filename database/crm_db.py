@@ -434,6 +434,102 @@ class CRMDbMixin:
             await self.connection.commit()
         return True
 
+    async def _load_student_groups_map(self, student_ids: List[int]) -> Dict[int, List[dict]]:
+        if not student_ids:
+            return {}
+        ph = ", ".join("?" * len(student_ids))
+        rows = await self.execute(
+            f"""SELECT gm.student_id, g.id, g.name
+                FROM crm_group_members gm
+                JOIN crm_groups g ON g.id = gm.group_id
+                WHERE gm.student_id IN ({ph})
+                ORDER BY g.name ASC""",
+            tuple(student_ids),
+            fetchall=True,
+        ) or []
+        res: Dict[int, List[dict]] = {sid: [] for sid in student_ids}
+        for sid, gid, gname in rows:
+            res.setdefault(sid, []).append({"id": gid, "name": gname})
+        return res
+
+    async def _load_calendar_names_map(self) -> Dict[str, str]:
+        rows = await self.execute("SELECT id, name FROM calendars", fetchall=True) or []
+        return {r[0]: r[1] for r in rows}
+
+    async def _find_student_ids_by_schedule(
+        self,
+        day_of_week: Optional[int],
+        time_from: Optional[str],
+        time_to: Optional[str],
+    ) -> set[int]:
+        """Возвращает множество student_id, у которых есть тренировка в указанный день/время."""
+        t_from = f"{time_from}:00" if time_from and len(time_from) == 5 else time_from
+        t_to = f"{time_to}:00" if time_to and len(time_to) == 5 else time_to
+
+        matched_sids: set[int] = set()
+        matched_gids: set[int] = set()
+
+        # 1) Повторяющиеся события
+        r_where = ["(student_id IS NOT NULL OR group_id IS NOT NULL)"]
+        r_params: list = []
+        if day_of_week is not None:
+            r_where.append("day_of_week=?")
+            r_params.append(day_of_week)
+        if t_from:
+            r_where.append("(end_time > ? OR end_time = '00:00:00')")
+            r_params.append(t_from)
+        if t_to:
+            r_where.append("start_time < ?")
+            r_params.append(t_to)
+        r_rows = await self.execute(
+            f"SELECT student_id, group_id FROM recurring_events WHERE {' AND '.join(r_where)}",
+            tuple(r_params),
+            fetchall=True,
+        ) or []
+        for sid, gid in r_rows:
+            if sid:
+                matched_sids.add(sid)
+            if gid:
+                matched_gids.add(gid)
+
+        # 2) Одиночные события (активные)
+        s_where = ["status IN ('confirmed', 'pending_payment')", "(student_id IS NOT NULL OR group_id IS NOT NULL)"]
+        s_params: list = []
+        s_rows = await self.execute(
+            f"SELECT student_id, group_id, start_datetime, end_datetime FROM single_events WHERE {' AND '.join(s_where)}",
+            tuple(s_params),
+            fetchall=True,
+        ) or []
+        for sid, gid, st_dt_s, en_dt_s in s_rows:
+            try:
+                st_dt = datetime.fromisoformat(st_dt_s)
+                if day_of_week is not None and st_dt.weekday() != day_of_week:
+                    continue
+                st_t = st_dt_s[11:19]
+                en_t = en_dt_s[11:19]
+                if t_from and en_t != "00:00:00" and en_t <= t_from:
+                    continue
+                if t_to and st_t >= t_to:
+                    continue
+                if sid:
+                    matched_sids.add(sid)
+                if gid:
+                    matched_gids.add(gid)
+            except Exception:
+                continue
+
+        if matched_gids:
+            ph = ", ".join("?" * len(matched_gids))
+            gm_rows = await self.execute(
+                f"SELECT student_id FROM crm_group_members WHERE group_id IN ({ph})",
+                tuple(matched_gids),
+                fetchall=True,
+            ) or []
+            for (sid,) in gm_rows:
+                matched_sids.add(sid)
+
+        return matched_sids
+
     async def search_crm_students(
         self,
         requester_id: int,
@@ -441,6 +537,12 @@ class CRMDbMixin:
         calendar_id: Optional[str] = None,
         status: Optional[str] = None,
         billing_type: Optional[str] = None,
+        group_id: Optional[int] = None,
+        without_group: bool = False,
+        trainer_id: Optional[int] = None,
+        day_of_week: Optional[int] = None,
+        time_from: Optional[str] = None,
+        time_to: Optional[str] = None,
         limit: int = 30,
     ) -> List[dict]:
         where_parts = []
@@ -454,8 +556,21 @@ class CRMDbMixin:
         if billing_type:
             where_parts.append("COALESCE(billing_type, 'subscription')=?")
             params.append(billing_type)
+        if trainer_id is not None:
+            where_parts.append("trainer_id=?")
+            params.append(trainer_id)
+        if group_id is not None:
+            where_parts.append("id IN (SELECT student_id FROM crm_group_members WHERE group_id=?)")
+            params.append(group_id)
+        elif without_group:
+            where_parts.append("id NOT IN (SELECT student_id FROM crm_group_members)")
+
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         sql = f"SELECT {self._STUDENT_SELECT_COLS} FROM crm_students {where_sql} ORDER BY full_name ASC"
+
+        schedule_sids: Optional[set[int]] = None
+        if day_of_week is not None or time_from or time_to:
+            schedule_sids = await self._find_student_ids_by_schedule(day_of_week, time_from, time_to)
 
         rows = await self.execute(sql, tuple(params), fetchall=True) or []
         q_norm = q.strip().casefold()
@@ -464,6 +579,8 @@ class CRMDbMixin:
         result = []
         for r in rows:
             stu = self._student_row_to_dict(r)
+            if schedule_sids is not None and stu["id"] not in schedule_sids:
+                continue
             if not await self.can_access_student_finances(requester_id, stu):
                 continue
             if q_norm:
@@ -474,6 +591,12 @@ class CRMDbMixin:
             result.append(stu)
             if len(result) >= limit:
                 break
+
+        groups_map = await self._load_student_groups_map([s["id"] for s in result])
+        cal_names = await self._load_calendar_names_map()
+        for s in result:
+            s["groups"] = groups_map.get(s["id"], [])
+            s["calendar_name"] = cal_names.get(s["calendar_id"]) if s.get("calendar_id") else None
         return result
 
     async def link_student_by_invite_token(
@@ -652,6 +775,11 @@ class CRMDbMixin:
                     pass
             stu["days_until_payment"] = days_until
             result.append(stu)
+        groups_map = await self._load_student_groups_map([s["id"] for s in result])
+        cal_names = await self._load_calendar_names_map()
+        for s in result:
+            s["groups"] = groups_map.get(s["id"], [])
+            s["calendar_name"] = cal_names.get(s["calendar_id"]) if s.get("calendar_id") else None
         return result
 
     async def record_student_payment(

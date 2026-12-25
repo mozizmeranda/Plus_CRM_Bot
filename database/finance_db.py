@@ -1250,6 +1250,9 @@ class FinanceDbMixin:
         ) or []
 
         # Лист «Абонементы» в формате таблицы клуба (все клубные ученики корта)
+        cal_row = await self.execute("SELECT name FROM calendars WHERE id=?", (calendar_id,), fetchone=True)
+        calendar_name = cal_row[0] if cal_row else calendar_id
+
         all_stu_rows = await self.execute(
             """SELECT s.id, s.full_name, s.subscription_start_date, s.next_payment_date,
                       s.status, COALESCE(s.billing_type, 'subscription'), s.payment_amount,
@@ -1286,7 +1289,7 @@ class FinanceDbMixin:
             comment_val = (last_p[3] if last_p and last_p[3] else s_notes) or ""
             subscriptions.append([
                 idx,
-                calendar_id,
+                calendar_name,
                 s_groups or ("Разовые" if s_bill == "per_session" else "Индивидуально"),
                 s_name,
                 s_sub_start or "",
@@ -1301,6 +1304,7 @@ class FinanceDbMixin:
             ])
 
         return {
+            "calendar_name": calendar_name,
             "stats": stats,
             "trainers": trainers,
             "subscriptions": subscriptions,
@@ -1309,4 +1313,191 @@ class FinanceDbMixin:
             "expenses": expenses,
             "payouts": payouts,
             "refunds": refunds,
+        }
+
+    async def get_payments_overview(
+        self,
+        requester_id: int,
+        calendar_id: Optional[str] = None,
+        group_id: Optional[int] = None,
+        without_group: bool = False,
+        trainer_id: Optional[int] = None,
+        payment_state: str = "all",
+        q: str = "",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> dict:
+        where_parts = ["COALESCE(status, '') != 'archived'"]
+        params: list = []
+        if calendar_id:
+            where_parts.append("(calendar_id=? OR calendar_id IS NULL)")
+            params.append(calendar_id)
+        if trainer_id is not None:
+            where_parts.append("trainer_id=?")
+            params.append(trainer_id)
+        if group_id is not None:
+            where_parts.append("id IN (SELECT student_id FROM crm_group_members WHERE group_id=?)")
+            params.append(group_id)
+        elif without_group:
+            where_parts.append("id NOT IN (SELECT student_id FROM crm_group_members)")
+
+        sql = f"SELECT {self._STUDENT_SELECT_COLS} FROM crm_students WHERE {' AND '.join(where_parts)} ORDER BY full_name ASC"
+        rows = await self.execute(sql, tuple(params), fetchall=True) or []
+
+        q_norm = q.strip().casefold()
+        q_digits = "".join(ch for ch in q if ch.isdigit())
+
+        accessible: List[dict] = []
+        for r in rows:
+            stu = self._student_row_to_dict(r)
+            if not await self.can_access_student_finances(requester_id, stu):
+                continue
+            if q_norm:
+                name_match = q_norm in (stu["full_name"] or "").casefold()
+                phone_digits = "".join(ch for ch in (stu["phone"] or "") if ch.isdigit())
+                phone_match = bool(q_digits and q_digits in phone_digits)
+                if not (name_match or phone_match):
+                    continue
+            accessible.append(stu)
+
+        stu_ids = [s["id"] for s in accessible]
+        groups_map = await self._load_student_groups_map(stu_ids)
+        cal_names = await self._load_calendar_names_map()
+
+        tr_rows = await self.execute("SELECT telegram_id, full_name FROM calendar_users", fetchall=True) or []
+        tr_names = {r[0]: r[1] for r in tr_rows}
+
+        # Последний активный платёж для каждого ученика (1 батч-запрос)
+        last_pay_map: Dict[int, dict] = {}
+        if stu_ids:
+            ph = ", ".join("?" * len(stu_ids))
+            p_where = [f"student_id IN ({ph})", "COALESCE(status, 'active') = 'active'"]
+            p_params: list = list(stu_ids)
+            if from_date:
+                p_where.append("paid_at >= ?")
+                p_params.append(from_date)
+            if to_date:
+                p_where.append("paid_at <= ?")
+                p_params.append(to_date)
+            p_rows = await self.execute(
+                f"""SELECT student_id, amount, paid_at, payment_method,
+                           COALESCE(student_comment, comment), admin_comment
+                    FROM crm_student_payments
+                    WHERE {' AND '.join(p_where)}
+                    ORDER BY paid_at DESC, id DESC""",
+                tuple(p_params),
+                fetchall=True,
+            ) or []
+            for sid, amt, p_at, pm, s_comm, a_comm in p_rows:
+                if sid not in last_pay_map:
+                    last_pay_map[sid] = {
+                        "amount": amt,
+                        "paid_at": p_at,
+                        "payment_method": pm,
+                        "student_comment": s_comm,
+                        "admin_comment": a_comm,
+                    }
+
+        today = datetime.now(tashkent_tz).date()
+        counts = {"all": 0, "paid": 0, "debtors": 0, "overdue": 0, "paused": 0, "per_session": 0}
+        enriched: List[dict] = []
+        total_paid_amount = 0.0
+        total_debt_amount = 0.0
+
+        for stu in accessible:
+            sid = stu["id"]
+            lp = last_pay_map.get(sid)
+            is_per_session = stu.get("billing_type") == "per_session"
+            is_paused = stu.get("status") == "paused"
+
+            days_until = None
+            if stu.get("next_payment_date"):
+                try:
+                    days_until = (date.fromisoformat(stu["next_payment_date"]) - today).days
+                except ValueError:
+                    pass
+
+            is_overdue = (
+                not is_per_session
+                and not is_paused
+                and (stu.get("status") == "waiting_for_payment" or (days_until is not None and days_until < 0))
+            )
+            is_debtor = (
+                not is_per_session
+                and not is_paused
+                and (
+                    is_overdue
+                    or (days_until is not None and days_until <= 7)
+                    or (lp is None and stu.get("status") != "active")
+                )
+            )
+            is_paid = (lp is not None) and (stu.get("status") != "waiting_for_payment") and not is_paused
+
+            counts["all"] += 1
+            if is_paused:
+                counts["paused"] += 1
+            elif is_per_session:
+                counts["per_session"] += 1
+            else:
+                if is_paid:
+                    counts["paid"] += 1
+                if is_debtor:
+                    counts["debtors"] += 1
+                if is_overdue:
+                    counts["overdue"] += 1
+
+            item = {
+                "id": sid,
+                "full_name": stu["full_name"],
+                "phone": stu["phone"],
+                "calendar_id": stu.get("calendar_id"),
+                "calendar_name": cal_names.get(stu["calendar_id"]) if stu.get("calendar_id") else None,
+                "groups": groups_map.get(sid, []),
+                "trainer_id": stu.get("trainer_id"),
+                "trainer_name": tr_names.get(stu["trainer_id"]) if stu.get("trainer_id") else None,
+                "billing_type": stu.get("billing_type", "subscription"),
+                "status": stu.get("status"),
+                "subscription_start_date": stu.get("subscription_start_date"),
+                "next_payment_date": stu.get("next_payment_date"),
+                "days_until_payment": days_until,
+                "payment_amount": stu.get("payment_amount"),
+                "last_paid_at": lp["paid_at"] if lp else None,
+                "last_paid_amount": lp["amount"] if lp else None,
+                "last_payment_method": lp["payment_method"] if lp else None,
+                "last_student_comment": lp["student_comment"] if lp else None,
+                "last_admin_comment": lp["admin_comment"] if lp else None,
+                "notes": stu.get("notes"),
+                "is_paid": is_paid,
+                "is_debtor": is_debtor,
+                "is_overdue": is_overdue,
+            }
+
+            if payment_state == "paid" and not is_paid:
+                continue
+            if payment_state == "debtors" and not is_debtor:
+                continue
+            if payment_state == "overdue" and not is_overdue:
+                continue
+            if payment_state == "paused" and not is_paused:
+                continue
+            if payment_state == "per_session" and not is_per_session:
+                continue
+
+            if lp:
+                total_paid_amount += lp["amount"] or 0.0
+            if is_debtor:
+                total_debt_amount += stu.get("payment_amount") or 0.0
+            enriched.append(item)
+
+        return {
+            "counts": counts,
+            "summary": {
+                "total_students": len(enriched),
+                "paid_count": sum(1 for x in enriched if x["is_paid"]),
+                "debtors_count": sum(1 for x in enriched if x["is_debtor"]),
+                "paused_count": sum(1 for x in enriched if x["status"] == "paused"),
+                "total_paid_amount": total_paid_amount,
+                "total_debt_amount": total_debt_amount,
+            },
+            "items": enriched,
         }
