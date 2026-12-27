@@ -24,6 +24,7 @@ async def get_profile(telegram_id: int):
     result = {
         "name": rows['profile'][0],
         "phone": rows['profile'][1],
+        "hot_slots_notify": bool(rows['profile'][2]),
         "bookings": []
     }
 
@@ -63,6 +64,27 @@ async def update_profile(telegram_id: int, body: models.UpdateProfileBody):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"error": f"Ошибка при обновлении профиля: {str(e)}"}
         )
+
+
+@profile_router.put("/{telegram_id}/notifications")
+async def update_profile_notifications(telegram_id: int, body: models.UpdateNotificationsBody):
+    """
+    Включение или отключение уведомлений о горячих слотах в профиле пользователя.
+    """
+    updated = await db.set_user_hot_slots_notify(telegram_id, body.hot_slots_notify)
+    if not updated:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": "Пользователь не найден"}
+        )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "status": "success",
+            "telegram_id": telegram_id,
+            "hot_slots_notify": body.hot_slots_notify,
+        }
+    )
 
 
 def _error(status_code: int, message: str) -> JSONResponse:

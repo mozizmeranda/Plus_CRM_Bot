@@ -302,6 +302,38 @@ async def crm_poll_callback(call: types.CallbackQuery):
     await call.answer(reply_text)
 
 
+_HOT_NOTIFY_OFF_TEXTS = {
+    "ru": "🔕 Вы отписались от уведомлений о горячих слотах. Вернуть их можно в профиле.",
+    "en": "🔕 You have unsubscribed from hot slot notifications. You can re-enable them in your profile.",
+    "uz": "🔕 Qaynoq slotlar haqidagi bildirishnomalar o'chirildi. Ularni profildan qayta yoqishingiz mumkin.",
+    "uz-cyr": "🔕 Қайноқ слотлар ҳақидаги билдиришномалар ўчирилди. Уларни профилдан қайта ёқишингиз мумкин.",
+}
+
+
+@dp.callback_query(F.data == "hot_notify_off")
+async def hot_slots_notify_off(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    await db.set_user_hot_slots_notify(user_id, False)
+    lang = await db.get_user_language(user_id) or "ru"
+    reply_msg = _HOT_NOTIFY_OFF_TEXTS.get(lang, _HOT_NOTIFY_OFF_TEXTS["ru"])
+
+    # Убираем кнопку отписки, оставляя кнопку Mini App (и любые другие кнопки)
+    if call.message and call.message.reply_markup and call.message.reply_markup.inline_keyboard:
+        new_rows = []
+        for row in call.message.reply_markup.inline_keyboard:
+            kept = [btn for btn in row if btn.callback_data != "hot_notify_off"]
+            if kept:
+                new_rows.append(kept)
+        try:
+            await call.message.edit_reply_markup(
+                reply_markup=types.InlineKeyboardMarkup(inline_keyboard=new_rows) if new_rows else None
+            )
+        except Exception as exc:
+            logger.warning("Failed to update markup on hot_notify_off for %s: %s", user_id, exc)
+
+    await call.answer(reply_msg, show_alert=True)
+
+
 @bot_router.post("", status_code=status.HTTP_200_OK)
 async def telegram_webhook(
         request: Request,

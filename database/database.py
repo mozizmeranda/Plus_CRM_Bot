@@ -57,6 +57,7 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
         await self.connection.execute("PRAGMA busy_timeout = 5000;")
         await run_crm_migrations(self.connection)
         await run_migrations(self.connection)
+        await self.create_promo_tables()
 
     async def close(self):
         """Закрывает соединение"""
@@ -198,7 +199,7 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
         await self.execute(sql, parameters=tuple(params), commit=True)
 
     async def get_full_profile(self, telegram_id: int):
-        profile_sql = "SELECT name, number FROM users WHERE id=?"
+        profile_sql = "SELECT name, number, COALESCE(hot_slots_notify, 1) FROM users WHERE id=?"
 
         bookings_sql = """
             SELECT
@@ -461,10 +462,17 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
                 await conn.rollback()
                 return {"status": "not_found"}
 
+            total_price = 0
+            confirmed_slots: List[str] = []
+            booked_location = None
+            booked_date = None
             for rec in holds:
                 location = rec[0]
                 date_str = rec[1]
                 slot_time = rec[2]
+                booked_location = location
+                booked_date = date_str
+                confirmed_slots.append(slot_time)
 
                 dts = self._slot_to_datetimes(date_str, slot_time)
                 event_id = None
@@ -477,11 +485,9 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
                     )
                     event_id = cursor.lastrowid
 
-                async with conn.execute(
-                    "SELECT price FROM price WHERE location=? AND time_slot=?", (location, slot_time)
-                ) as cur:
-                    prow = await cur.fetchone()
-                price = prow[0] if prow else 0
+                eff = await self._effective_slot_price(location, date_str, slot_time)
+                price = eff["effective_price"] if eff else 0
+                total_price += price
 
                 await conn.execute(
                     """INSERT INTO bookings
@@ -492,7 +498,13 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
 
             await conn.execute("DELETE FROM pending_table WHERE temporary_order_id=?", (order_id,))
             await conn.commit()
-            return {"status": "created"}
+            return {
+                "status": "created",
+                "location": booked_location,
+                "booking_date": booked_date,
+                "slots": confirmed_slots,
+                "total_price": total_price,
+            }
         except Exception:
             await conn.rollback()
             logger.exception("confirm_pending_booking failed: order_id=%s", order_id)
@@ -1056,13 +1068,9 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
                         row = await cur.fetchone()
                     event_row_id = row[0] if row else None
 
-                # 4. Получаем цену
-                async with conn.execute(
-                    "SELECT price FROM price WHERE location=? AND time_slot=?",
-                    (location, slot_time),
-                ) as cur:
-                    prow = await cur.fetchone()
-                price = prow[0] if prow else 0.0
+                # 4. Получаем эффективную цену с учётом скидки
+                eff = await self._effective_slot_price(location, date_str, slot_time)
+                price = eff["effective_price"] if eff else 0.0
 
                 # 5. Создаём запись в bookings
                 await conn.execute(
@@ -2046,6 +2054,309 @@ class Database(CRMDbMixin, FeedMarketDbMixin, FinanceDbMixin):
         except Exception:
             logger.exception("get_events_on_date failed: calendar_id=%s, target_date=%s", calendar_id, target_date)
             return {"date": target_date, "single_events": [], "recurring_instances": []}
+
+    # ─── Hot Slots, Slot Discounts & Payment Notifications ───────────────────
+
+    async def create_promo_tables(self) -> None:
+        """Идемпотентные миграции для горячих слотов, скидок и настроек уведомлений."""
+        await self.connection.execute(
+            """CREATE TABLE IF NOT EXISTS slot_discounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                location TEXT NOT NULL,
+                booking_date TEXT NOT NULL,
+                time_slot TEXT NOT NULL,
+                original_price INTEGER NOT NULL,
+                discount_price INTEGER NOT NULL,
+                created_by INTEGER,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (location, booking_date, time_slot)
+            )"""
+        )
+        await self.connection.execute(
+            """CREATE INDEX IF NOT EXISTS ix_slot_discounts_loc_date_slot
+               ON slot_discounts (location, booking_date, time_slot)"""
+        )
+
+        # users.hot_slots_notify
+        async with self.connection.execute("PRAGMA table_info(users)") as cur:
+            user_cols = {row[1] for row in await cur.fetchall()}
+        if user_cols and "hot_slots_notify" not in user_cols:
+            await self.connection.execute(
+                "ALTER TABLE users ADD COLUMN hot_slots_notify INTEGER DEFAULT 1"
+            )
+
+        # calendar_members.notify_on_payment
+        async with self.connection.execute("PRAGMA table_info(calendar_members)") as cur:
+            cm_cols = {row[1] for row in await cur.fetchall()}
+        if cm_cols and "notify_on_payment" not in cm_cols:
+            await self.connection.execute(
+                "ALTER TABLE calendar_members ADD COLUMN notify_on_payment INTEGER DEFAULT 1"
+            )
+
+        await self.connection.commit()
+
+    async def _effective_slot_price(
+        self, location: str, booking_date: str, time_slot: str
+    ) -> Optional[dict]:
+        """
+        Возвращает базовую и эффективную цену слота с учётом точечной скидки
+        для конкретной пары (location, booking_date, time_slot).
+        """
+        async with self.connection.execute(
+            "SELECT price FROM price WHERE location = ? AND time_slot = ?",
+            (location, time_slot),
+        ) as cur:
+            prow = await cur.fetchone()
+        if not prow or prow[0] is None:
+            return None
+        base_price = int(prow[0])
+
+        async with self.connection.execute(
+            """SELECT discount_price FROM slot_discounts
+               WHERE location = ? AND booking_date = ? AND time_slot = ?""",
+            (location, booking_date, time_slot),
+        ) as cur:
+            drow = await cur.fetchone()
+
+        if drow and drow[0] is not None and 0 < int(drow[0]) < base_price:
+            disc = int(drow[0])
+            return {
+                "time_slot": time_slot,
+                "original_price": base_price,
+                "discount_price": disc,
+                "effective_price": disc,
+                "has_discount": True,
+            }
+        return {
+            "time_slot": time_slot,
+            "original_price": base_price,
+            "discount_price": None,
+            "effective_price": base_price,
+            "has_discount": False,
+        }
+
+    async def get_effective_prices_bulk(
+        self, location: str, booking_date: str, time_slots: list
+    ) -> List[dict]:
+        result: List[dict] = []
+        for slot in time_slots:
+            info = await self._effective_slot_price(location, booking_date, slot)
+            if info:
+                result.append(info)
+        return result
+
+    @serialized_transaction
+    async def upsert_slot_discounts(
+        self,
+        location: str,
+        booking_date: str,
+        time_slots: List[str],
+        discount_price: int,
+        created_by: int,
+    ) -> dict:
+        conn = self.connection
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            saved = []
+            for slot in time_slots:
+                occupied, cap = await self._slot_occupancy(location, booking_date, slot)
+                if occupied >= cap:
+                    await conn.rollback()
+                    return {"status": "occupied", "slot": slot}
+
+                async with conn.execute(
+                    "SELECT price FROM price WHERE location=? AND time_slot=?",
+                    (location, slot),
+                ) as cur:
+                    prow = await cur.fetchone()
+                if not prow or prow[0] is None:
+                    await conn.rollback()
+                    return {"status": "no_price", "slot": slot}
+                orig_price = int(prow[0])
+                if not (0 < discount_price < orig_price):
+                    await conn.rollback()
+                    return {
+                        "status": "invalid_price",
+                        "slot": slot,
+                        "original_price": orig_price,
+                    }
+
+                await conn.execute(
+                    """INSERT INTO slot_discounts
+                           (location, booking_date, time_slot, original_price, discount_price, created_by)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(location, booking_date, time_slot)
+                       DO UPDATE SET
+                           original_price = excluded.original_price,
+                           discount_price = excluded.discount_price,
+                           created_by = excluded.created_by,
+                           created_at = CURRENT_TIMESTAMP""",
+                    (location, booking_date, slot, orig_price, discount_price, created_by),
+                )
+                saved.append({
+                    "location": location,
+                    "booking_date": booking_date,
+                    "time_slot": slot,
+                    "original_price": orig_price,
+                    "discount_price": discount_price,
+                    "created_by": created_by,
+                })
+
+            await conn.commit()
+            return {"status": "ok", "discounts": saved}
+        except Exception:
+            await conn.rollback()
+            logger.exception("upsert_slot_discounts failed")
+            raise
+
+    @serialized_transaction
+    async def delete_slot_discounts(
+        self, location: str, booking_date: str, time_slots: List[str]
+    ) -> int:
+        if not time_slots:
+            return 0
+        conn = self.connection
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            ph = ", ".join("?" * len(time_slots))
+            cur = await conn.execute(
+                f"""DELETE FROM slot_discounts
+                    WHERE location = ? AND booking_date = ? AND time_slot IN ({ph})""",
+                (location, booking_date, *time_slots),
+            )
+            deleted = cur.rowcount or 0
+            await conn.commit()
+            return deleted
+        except Exception:
+            await conn.rollback()
+            logger.exception("delete_slot_discounts failed")
+            raise
+
+    async def list_slot_discounts(
+        self, location: str, booking_date: Optional[str] = None
+    ) -> List[dict]:
+        sql = """SELECT id, location, booking_date, time_slot, original_price, discount_price, created_by, created_at
+                 FROM slot_discounts WHERE location = ?"""
+        params: list = [location]
+        if booking_date:
+            sql += " AND booking_date = ?"
+            params.append(booking_date)
+        sql += " ORDER BY booking_date ASC, time_slot ASC"
+        rows = await self.execute(sql, tuple(params), fetchall=True) or []
+        return [
+            {
+                "id": r[0],
+                "location": r[1],
+                "booking_date": r[2],
+                "time_slot": r[3],
+                "original_price": r[4],
+                "discount_price": r[5],
+                "created_by": r[6],
+                "created_at": r[7],
+            }
+            for r in rows
+        ]
+
+    @serialized_transaction
+    async def check_slots_availability_and_prices(
+        self, location: str, booking_date: str, time_slots: List[str]
+    ) -> dict:
+        conn = self.connection
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            slots_info = []
+            for slot in time_slots:
+                occupied, cap = await self._slot_occupancy(location, booking_date, slot)
+                if occupied >= cap:
+                    await conn.rollback()
+                    return {"status": "occupied", "slot": slot}
+                eff = await self._effective_slot_price(location, booking_date, slot)
+                if not eff:
+                    await conn.rollback()
+                    return {"status": "no_price", "slot": slot}
+                slots_info.append(eff)
+            await conn.rollback()
+            return {"status": "ok", "slots": slots_info}
+        except Exception:
+            await conn.rollback()
+            raise
+
+    async def get_hot_slots_subscribers(self) -> List[Tuple[int, str]]:
+        rows = await self.execute(
+            "SELECT id, COALESCE(language, 'ru') FROM users WHERE COALESCE(hot_slots_notify, 1) = 1",
+            fetchall=True,
+        ) or []
+        return [(int(r[0]), r[1] or "ru") for r in rows]
+
+    @serialized_transaction
+    async def set_user_hot_slots_notify(self, telegram_id: int, enabled: bool) -> bool:
+        conn = self.connection
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            async with conn.execute("SELECT 1 FROM users WHERE id = ?", (telegram_id,)) as cur:
+                if not await cur.fetchone():
+                    await conn.rollback()
+                    return False
+            await conn.execute(
+                "UPDATE users SET hot_slots_notify = ? WHERE id = ?",
+                (1 if enabled else 0, telegram_id),
+            )
+            await conn.commit()
+            return True
+        except Exception:
+            await conn.rollback()
+            raise
+
+    async def get_court_members_payment_notify(self, location: str) -> List[dict]:
+        rows = await self.execute(
+            """SELECT cm.telegram_id, cu.username, cu.full_name, cm.role,
+                      COALESCE(cm.notify_on_payment, 1)
+               FROM calendar_members cm
+               LEFT JOIN calendar_users cu ON cu.telegram_id = cm.telegram_id
+               WHERE cm.calendar_id = ?
+               ORDER BY cm.role ASC, cu.full_name ASC""",
+            (location,),
+            fetchall=True,
+        ) or []
+        return [
+            {
+                "telegram_id": r[0],
+                "username": r[1],
+                "full_name": r[2],
+                "role": r[3],
+                "notify_on_payment": bool(r[4]),
+            }
+            for r in rows
+        ]
+
+    @serialized_transaction
+    async def set_court_member_payment_notify(
+        self, location: str, telegram_id: int, notify_on_payment: bool
+    ) -> bool:
+        conn = self.connection
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                """UPDATE calendar_members
+                   SET notify_on_payment = ?
+                   WHERE calendar_id = ? AND telegram_id = ?""",
+                (1 if notify_on_payment else 0, location, telegram_id),
+            )
+            updated = (cur.rowcount or 0) > 0
+            await conn.commit()
+            return updated
+        except Exception:
+            await conn.rollback()
+            raise
+
+    async def get_payment_notify_recipients(self, location: str) -> List[int]:
+        rows = await self.execute(
+            """SELECT telegram_id FROM calendar_members
+               WHERE calendar_id = ? AND COALESCE(notify_on_payment, 1) = 1""",
+            (location,),
+            fetchall=True,
+        ) or []
+        return [int(r[0]) for r in rows]
 
 
 db = Database()

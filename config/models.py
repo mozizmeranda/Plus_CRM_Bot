@@ -46,6 +46,10 @@ class UpdateProfileBody(BaseModel):
     phone: Optional[str] = Field(None, description="Новый номер телефона")
 
 
+class UpdateNotificationsBody(BaseModel):
+    hot_slots_notify: bool = Field(..., description="Получать уведомления о горячих слотах")
+
+
 class SetActiveLocation(BaseModel):
     is_active: bool
     location: Literal["A", "B"]

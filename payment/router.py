@@ -69,11 +69,20 @@ async def send_photo_payment(
             f"📋 <b>ID</b> #{user_id}\n"
             f"👤 <b>Имя</b>: {name}\n"
             f"📞 <b>Номер</b>: {phone}\n"
-        f"📍 <b>Локация</b>: {location_name[0] if location_name else loc}\n"
+            f"📍 <b>Локация</b>: {location_name[0] if location_name else loc}\n"
             f"📅 <b>Дата</b>: {date}\n"
             f"⏰ Слот: {parsed_slots}\n"
             f"Цена: {price or 'Не указана'}"
         )
+
+        eff_prices = await db.get_effective_prices_bulk(loc, date, parsed_slots)
+        discount_lines = [
+            f"• {p['time_slot']}: <s>{p['original_price']:,}</s> → <b>{p['discount_price']:,}</b> сум".replace(",", " ")
+            for p in eff_prices
+            if p["has_discount"]
+        ]
+        if discount_lines:
+            caption += "\n\n🏷 <b>Скидка от тренера:</b>\n" + "\n".join(discount_lines)
 
         for time_slot in parsed_slots:
             await db.create_pending_booking(booking_id, loc, date, time_slot, user_id)

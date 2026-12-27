@@ -95,3 +95,5 @@ LOCATIONS_YANDEX_MAPS: dict[str, str] = json.loads(
 MINI_APP_URL: str = env.str("MINI_APP_URL")
 PLAY_ON_API_KEY: str = env.str("PLAY_ON_API_KEY")
 BOT_LINK: str = env.str("BOT_LINK", default="")
+GEMINI_API_KEY: str = env.str("GEMINI_API_KEY", default="")
+GEMINI_MODEL: str = env.str("GEMINI_MODEL", default="gemini-2.5-flash")

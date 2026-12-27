@@ -23,12 +23,13 @@ import httpx
 from payment.router import router as payment_router
 from profile.profile_endpoint import profile_router
 from admin.admin_handler import router as admin_router
+from admin.hot_slots import router as hot_slots_router
 from datetime import datetime, timedelta, timezone
 
 from telegram_bot.bot_app import dp, bot, bot_router
 from database.database import db
 from typing import Dict, Any
-from utils import notify_admin, nanoid_generate
+from utils import notify_admin, nanoid_generate, notify_court_members_payment
 
 from calendar_api.calendar import router as calendar_router
 from calendar_api.event import router as event_router
@@ -117,6 +118,7 @@ app.include_router(market_public_router)
 app.include_router(market_admin_router)
 app.include_router(content_admins_router)
 app.include_router(admin_router)
+app.include_router(hot_slots_router)
 
 
 app.add_middleware(
@@ -386,8 +388,8 @@ async def get_full_price_handler(body: models.GetFullPriceBody):
         last = slot_keys[-1]
         summary_time_slot = f"{first[:5]}-{last[6:]}"
 
-        prices = await db.get_prices_bulk(location, slot_keys)
-        total_price = sum(prices)
+        eff_prices = await db.get_effective_prices_bulk(location, booking_date, slot_keys)
+        total_price = sum(p["effective_price"] for p in eff_prices)
 
         delta = 4
         if telegram_id == 0:
@@ -467,6 +469,17 @@ async def perform_booking_endpoint(body: models.PerformBookingBody = Body(...), 
         if res["status"] == "not_found":
             return JSONResponse(status_code=status.HTTP_404_NOT_FOUND,
                                 content={"error": "Бронь не найдена или истекло время"})
+        await notify_court_members_payment(
+            bot=bot,
+            db=db,
+            location=res["location"],
+            booking_date=res["booking_date"],
+            time_slots=res["slots"],
+            total_price=res["total_price"],
+            order_id=body.booking_id,
+            client_name="PlayOn",
+            client_phone=body.number,
+        )
         return JSONResponse(status_code=status.HTTP_201_CREATED,
                             content={"status": "success", "message": "Бронь успешно подтверждена"})
     except Exception as e:
