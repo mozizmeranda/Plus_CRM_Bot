@@ -224,11 +224,11 @@ async def free_slots_endpoint(request: Request, body: models.FreeSlotsBody):
         "free-slots: location=%s date=%d-%02d-%02d",
         body.location, body.year, body.month, body.day,
     )
-    # if body.location == "C":
-    #     return JSONResponse(
-    #         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-    #         content={"message": f"Корт не доступен"}
-    #     )
+    if body.location == "C":
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"message": f"Корт не доступен"}
+        )
 
     try:
         result = await _get_free_slots_from_db(body.location, body.year, body.month, body.day)
