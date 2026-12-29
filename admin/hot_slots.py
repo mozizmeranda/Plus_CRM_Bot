@@ -24,7 +24,7 @@ router = APIRouter(prefix="/admin", tags=["Hot Slots"])
 
 # ─── Constants & Localization ────────────────────────────────────────────────
 
-CLUB_NAME = "Ace Club"
+CLUB_NAME = "Tennis Plus"
 
 RU_MONTHS_GEN = {
     1: "января", 2: "февраля", 3: "марта", 4: "апреля",
